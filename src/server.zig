@@ -264,6 +264,13 @@ pub const Server = struct {
             },
             .@"lightning-rod", .steel => {},
         }
+        // No locator bar, which Lightning Rod, Pumpkin and SteelMC do not have and Folia turns
+        // off: its waypoints were most of what the servers that have it sent players in sight
+        // of each other.
+        switch (self.options.kind) {
+            .vanilla, .paper, .@"paper-antifreecam", .folia, .@"fabric-optimized" => try self.console("gamerule locator_bar false"),
+            .@"lightning-rod", .pumpkin, .steel => {},
+        }
     }
 
     /// Summons the cows from `from` up to `to` around a player, through the console as an operator
