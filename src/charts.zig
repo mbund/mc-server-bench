@@ -1,7 +1,7 @@
 //! Charts for the report: for one terrain and scenario, a panel per measure with a line per server
-//! over player counts, or cow counts, on a log scale, or memory on a linear one up to the machine's,
-//! with the bench's limits marked, drawn as one SVG file. Measures of different units never share
-//! a panel.
+//! over player counts, or cow counts, on a log scale so a server using a little and one using
+//! thousands of times more both read, with the bench's limits marked, drawn as one SVG file.
+//! Measures of different units never share a panel.
 
 const std = @import("std");
 const server_module = @import("server.zig");
@@ -28,8 +28,8 @@ pub const measures = [_]Measure{
     .{ .title = "CPU time per tick", .unit = "ms", .path = &.{ "window", "cpu_ms_per_tick" } },
     .{ .title = "Mean tick time (mspt)", .unit = "ms", .path = &.{ "window", "mspt", "mean_ms" }, .reported = true, .limit = .{ .value = config.limits.mspt, .label = "tick budget" } },
     .{ .title = "Received per player", .unit = "KB/s", .path = &.{ "window", "received_kb_per_s_per_player" } },
-    // Memory reads against the machine's, from nothing to all of it.
-    .{ .title = "Peak memory", .unit = "GB", .path = &.{"peak_rss_mb"}, .factor = 1.0 / 1024.0, .scale = .linear },
+    // Memory reads against the machine's, up to all of it.
+    .{ .title = "Peak memory", .unit = "GB", .path = &.{"peak_rss_mb"}, .factor = 1.0 / 1024.0 },
     .{ .title = "Action acknowledged p99", .unit = "ms", .path = &.{ "window", "action_p99_ms" }, .limit = .{ .value = config.limits.action_p99_ms, .label = "limit" } },
 };
 
