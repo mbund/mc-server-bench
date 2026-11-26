@@ -52,7 +52,8 @@ pub const Panel = struct {
     series: []const Series,
     /// Lines across the panel besides the measure's limit, such as the machine's memory.
     thresholds: []const Threshold = &.{},
-    /// The top of a linear scale, which the panel reaches whatever its values.
+    /// The top of the scale, which the panel reaches whatever its values: on a log scale it ends
+    /// there rather than at the next decade.
     top: ?f64 = null,
 };
 
@@ -139,7 +140,7 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
         maximum = @max(maximum, threshold.value);
     }
     if (panel.top) |reach| maximum = @max(maximum, reach);
-    const range: Range = if (linear) .linear(maximum) else .log(minimum, maximum);
+    const range: Range = if (linear) .linear(maximum) else if (panel.top != null) .logTo(minimum, maximum) else .log(minimum, maximum);
     const scale = struct {
         fn at(value: f64, r: Range, t: f64, b: f64) f64 {
             return b - r.fraction(value) * (b - t);
@@ -230,6 +231,13 @@ const Range = struct {
         return .{ .scale = .log, .low = std.math.pow(f64, 10, low), .high = std.math.pow(f64, 10, high) };
     }
 
+    /// From the decade below `minimum` to `maximum` itself, as memory reads up to the machine's.
+    fn logTo(minimum: f64, maximum: f64) Range {
+        var low = std.math.pow(f64, 10, @floor(std.math.log10(minimum)));
+        if (low >= maximum) low /= 10;
+        return .{ .scale = .log, .low = low, .high = maximum };
+    }
+
     /// Steps of 1, 2 or 5 times a power of ten, about eight of them to the top.
     fn linear(maximum: f64) Range {
         const step = niceStep(maximum / 8);
@@ -280,6 +288,13 @@ test "memory on a machine of 15.6 GB reads in steps of 2 GB up to 16" {
     try std.testing.expectEqual(@as(f64, 2), range.step);
     try std.testing.expectEqual(@as(f64, 16), range.high);
     try std.testing.expectEqual(@as(f64, 0.5), range.fraction(8));
+}
+
+test "memory on a machine of 15.6 GB reads on a log scale up to 15.6, not the next decade" {
+    const range: Range = .logTo(0.14, 15.6);
+    try std.testing.expectEqual(@as(f64, 0.1), range.low);
+    try std.testing.expectEqual(@as(f64, 15.6), range.high);
+    try std.testing.expectEqual(@as(f64, 1), range.fraction(15.6));
 }
 
 test "a limit beyond every result still lies within a log range" {
