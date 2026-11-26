@@ -33,6 +33,10 @@ pub fn main(init: std.process.Init) !void {
     const cows = try std.fmt.parseInt(usize, arguments[2], 10);
     const encrypted = std.mem.eql(u8, arguments[3], "encrypted");
     if (!encrypted and !std.mem.eql(u8, arguments[3], "plain")) return error.InvalidArguments;
+    // Entity memory for the most cows, at four times the 2 KiB each takes: 8192 cows use 15 of
+    // the default's 64 MiB.
+    const default_entities: vanilla.Entities.Configuration = .{};
+    const entity_memory = @max(default_entities.memory, cows * 8 * 1024);
 
     const gameplay = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(vanilla.plugins(), .{
@@ -41,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
             lightning_rod.plugin.configured(Streaming, .{ .prefetch = 1, .hull = true }),
             lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = max_players, .render_distance = config.view_distance, .simulation_distance = config.simulation_distance }),
             lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(max_players)),
-            lightning_rod.plugin.configured(vanilla.Mobs, vanilla.Mobs.Configuration{ .maximum = @max(1024, cows) }),
+            lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration{ .memory = entity_memory }),
         }),
         lightning_rod.plugin.configured(Cows, Cows.Configuration{}),
         lightning_rod.plugin.configured(Teleports, Teleports.Configuration{}),
