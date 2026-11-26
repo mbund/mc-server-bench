@@ -131,7 +131,7 @@ fn usage() error{InvalidArguments} {
         \\                                    print what decides the world pregen makes, which CI keys it on
         \\  bench pregen [--server=vanilla|steel] [--terrain=flat|real|wide] [--radius=<chunks>] [--dimension=<name>]
         \\                                    generate a world runs start from, or add a dimension to it
-        \\servers: vanilla lightning-rod pumpkin steel paper paper-antifreecam folia fabric-optimized
+        \\servers: vanilla lightning-rod pumpkin steel paper folia fabric-optimized
         \\scenarios: idle wander spread explore build cows warp
         \\options: --warmup=<s> --seconds=<s> --server-cpus=<list> --bot-cpus=<list>
         \\         --bot-threads=<n> --join-interval=<ms> --read-interval=<us> --out=<directory> --keep-worlds

@@ -224,8 +224,8 @@ jobs:
         with:
           key: ${{ steps.key.outputs.key }}
 
-  # Vanilla, Paper, Paper with FPAntiFreecam, Folia and Fabric with its mods, kept for as long as
-  # their parts of setup.sh, from vanilla's jar to the end, stay the same.
+  # Vanilla, Paper, Folia and Fabric with its mods, kept for as long as their parts of setup.sh,
+  # from vanilla's jar to the end, stay the same.
   build-java:
     runs-on: ubuntu-26.04
     outputs:
@@ -250,7 +250,7 @@ jobs:
           distribution: temurin
           java-version: 25
       - if: steps.cache.outputs.cache-hit != 'true'
-        run: ./setup.sh vanilla paper paper-antifreecam folia fabric-optimized
+        run: ./setup.sh vanilla paper folia fabric-optimized
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:

@@ -16,8 +16,6 @@ pub const Kind = enum {
     steel,
     /// Paper as shipped.
     paper,
-    /// Paper with FPAntiFreecam, which sends each player only the blocks and entities it can see.
-    @"paper-antifreecam",
     /// Folia, Paper's fork that ticks regions of the world apart on threads of their own.
     folia,
     /// Fabric with the mods servers commonly run for performance: FerriteCore for memory, Lithium
@@ -25,7 +23,7 @@ pub const Kind = enum {
     @"fabric-optimized",
 
     pub fn isPaper(kind: Kind) bool {
-        return kind == .paper or kind == .@"paper-antifreecam" or kind == .folia;
+        return kind == .paper or kind == .folia;
     }
 
     pub fn stopsFromConsole(kind: Kind) bool {
@@ -47,7 +45,7 @@ pub const Kind = enum {
     /// Everything a server stores for its worlds, relative to the server's directory.
     pub fn worldPaths(kind: Kind) []const []const u8 {
         return switch (kind) {
-            .vanilla, .pumpkin, .paper, .@"paper-antifreecam", .folia, .@"fabric-optimized" => &.{"world"},
+            .vanilla, .pumpkin, .paper, .folia, .@"fabric-optimized" => &.{"world"},
             // Lightning Rod keeps its chunk cache and write ahead log beside the world.
             .@"lightning-rod" => &.{ "world", "world.cache", "world.wal" },
             .steel => &.{"saves"},
@@ -62,7 +60,6 @@ pub fn version(kind: Kind, allocator: std.mem.Allocator, io: std.Io, root: []con
     switch (kind) {
         .vanilla => return "26.2",
         .paper => return "26.2 build 135",
-        .@"paper-antifreecam" => return "26.2 build 135, FPAntiFreecam 1.5.3.1, PacketEvents 2.14.0",
         .folia => return "26.2 build 7",
         .@"fabric-optimized" => return "26.2, Fabric Loader 0.20.1, FerriteCore 9.0.0, Lithium 0.25.3, ScalableLux 0.3.0-alpha.0.3, Krypton 0.3.1",
         .@"lightning-rod", .pumpkin, .steel => {},
@@ -125,7 +122,7 @@ pub const terrain_seed = "8675309";
 pub fn worldSettings(allocator: std.mem.Allocator, kind: Kind, terrain: Terrain) ![]const u8 {
     const flat = terrain.isFlat();
     switch (kind) {
-        .vanilla, .paper, .@"paper-antifreecam", .folia, .@"fabric-optimized" => {
+        .vanilla, .paper, .folia, .@"fabric-optimized" => {
             if (!flat) return std.fmt.allocPrint(allocator, "level-seed={s}\n", .{terrain_seed});
             var escaped: std.ArrayList(u8) = .empty;
             for (flat_layers_json) |byte| {
@@ -256,7 +253,7 @@ pub const Server = struct {
     /// Settings only a console sets, sent once the server is ready and before anyone joins.
     pub fn configure(self: *Server) !void {
         switch (self.options.kind) {
-            .vanilla, .pumpkin, .paper, .@"paper-antifreecam", .folia, .@"fabric-optimized" => {
+            .vanilla, .pumpkin, .paper, .folia, .@"fabric-optimized" => {
                 // No natural spawning on any server, so mobs come only from scenarios.
                 try self.console("gamerule spawn_mobs false");
                 // Everyone spawns on the same block, as on the servers without a spawn radius.
@@ -268,7 +265,7 @@ pub const Server = struct {
         // off: its waypoints were most of what the servers that have it sent players in sight
         // of each other.
         switch (self.options.kind) {
-            .vanilla, .paper, .@"paper-antifreecam", .folia, .@"fabric-optimized" => try self.console("gamerule locator_bar false"),
+            .vanilla, .paper, .folia, .@"fabric-optimized" => try self.console("gamerule locator_bar false"),
             .@"lightning-rod", .pumpkin, .steel => {},
         }
     }
@@ -553,7 +550,7 @@ fn command(allocator: std.mem.Allocator, options: Options) ![]const []const u8 {
         }),
         // Paper converts the vanilla world it is given at every start, quickly, but first waits 30
         // seconds for its owner to stop it and make a backup, which a measured startup would count.
-        .paper, .@"paper-antifreecam" => try allocator.dupe([]const u8, &.{
+        .paper => try allocator.dupe([]const u8, &.{
             "java", heap, session.java_properties[0], session.java_properties[1], session.java_properties[2], "-Dpaper.disableMigrationDelay=true", "-jar", try std.fs.path.join(allocator, &.{ root, "servers/paper/paper.jar" }), "--nogui",
         }),
         .folia => try allocator.dupe([]const u8, &.{
@@ -579,7 +576,7 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     // Where vanilla's pregenerated world is, which every server reading vanilla worlds copies.
     const vanilla_world = try path(allocator, options.root, try path(allocator, try options.terrain.directory(allocator, "vanilla"), "world"));
     switch (options.kind) {
-        .vanilla, .paper, .@"paper-antifreecam", .folia, .@"fabric-optimized" => {
+        .vanilla, .paper, .folia, .@"fabric-optimized" => {
             if (options.kind.isPaper()) try preparePaper(allocator, io, options);
             if (options.kind == .@"fabric-optimized") try prepareFabric(allocator, io, options);
             try cwd.writeFile(io, .{ .sub_path = try path(allocator, options.directory, "eula.txt"), .data = "eula=true\n" });
@@ -669,8 +666,8 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
 }
 
 /// Links what setup.sh made for a Paper server, which it would otherwise rebuild in every fresh
-/// directory: the vanilla jar its launcher patched, the libraries it fetched, and for Paper with
-/// FPAntiFreecam the plugin. Paper fills in every setting left out.
+/// directory: the vanilla jar its launcher patched and the libraries it fetched. Paper fills in
+/// every setting left out.
 fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     const cwd = std.Io.Dir.cwd();
     const install = try std.fs.path.join(allocator, &.{ options.root, if (options.kind == .folia) "servers/folia" else "servers/paper" });
@@ -700,15 +697,6 @@ fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !voi
         \\  player-max-chunk-send-rate: -1.0
         \\
     });
-    if (options.kind == .@"paper-antifreecam") {
-        const plugins = try std.fs.path.join(allocator, &.{ install, "plugins-antifreecam" });
-        cwd.access(io, plugins, .{}) catch return error.MissingPaperSetup;
-        // A directory of its own, as plugins write their settings beside themselves.
-        const directory = try std.fs.path.join(allocator, &.{ options.directory, "plugins" });
-        try cwd.createDirPath(io, directory);
-        for ([_][]const u8{ "FPAntiFreeCam-1.5.31.jar", "packetevents-spigot-2.14.0.jar" }) |jar|
-            try cwd.symLink(io, try std.fs.path.join(allocator, &.{ plugins, jar }), try std.fs.path.join(allocator, &.{ directory, jar }), .{});
-    }
 }
 
 /// Links the mods setup.sh fetched and points the launcher at the vanilla jar the vanilla runs

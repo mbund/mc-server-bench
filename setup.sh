@@ -3,7 +3,7 @@
 # they read. Steps already done are skipped. `bench` builds only the bench, and the targets named
 # after a terrain only that world for one server family, which CI makes once in jobs of their own
 # and shares with the rest.
-# Usage: ./setup.sh [vanilla|lightning-rod|pumpkin|steel|paper|paper-antifreecam|folia|fabric-optimized|bench
+# Usage: ./setup.sh [vanilla|lightning-rod|pumpkin|steel|paper|folia|fabric-optimized|bench
 #                   |terrain-<terrain>|import-<terrain>|steel-<terrain>]..., with terrains real, flat, wide and tiled
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,7 +13,7 @@ if [ -z "${MC_SERVER_BENCH_SHELL:-}" ]; then exec nix develop --command "$0" "$@
 root=$PWD
 build=$root/servers/build
 mkdir -p "$build/versions"
-targets=" ${*:-bench vanilla lightning-rod pumpkin steel paper paper-antifreecam folia fabric-optimized terrain-real terrain-flat terrain-wide terrain-tiled import-real import-flat import-wide import-tiled steel-real steel-flat steel-wide steel-tiled} "
+targets=" ${*:-bench vanilla lightning-rod pumpkin steel paper folia fabric-optimized terrain-real terrain-flat terrain-wide terrain-tiled import-real import-flat import-wide import-tiled steel-real steel-flat steel-wide steel-tiled} "
 wants() {
   for name in "$@"; do [[ $targets == *" $name "* ]] && return 0; done
   return 1
@@ -45,7 +45,7 @@ if wants bench; then zig build -Drelease "$cpu"; fi
 # Vanilla 26.2, checked against the hash Mojang publishes. It also generates the worlds.
 jar=servers/vanilla/server.jar
 sha=823e2250d24b3ddac457a60c92a6a941943fcd6a
-if wants vanilla terrain-real terrain-flat terrain-wide terrain-tiled paper paper-antifreecam folia fabric-optimized; then
+if wants vanilla terrain-real terrain-flat terrain-wide terrain-tiled paper folia fabric-optimized; then
   if ! echo "$sha  $jar" | sha1sum --check --status 2>/dev/null; then
     mkdir -p servers/vanilla
     curl -fsSL -o "$jar" "https://piston-data.mojang.com/v1/objects/$sha/server.jar"
@@ -171,16 +171,8 @@ paper_family() {
   [ -d "servers/$1/versions" ] || (cd "servers/$1" && java -Dpaperclip.patchonly=true -jar "$1.jar")
 }
 # Paper 26.2 build 135.
-if wants paper paper-antifreecam; then
+if wants paper; then
   paper_family paper 135 ef3dbc68b013deafdbbee3bebf1ba351671ebcda94a8f136809b7532d5ba2fe1
-fi
-# Paper with FPAntiFreecam 1.5.3.1, which sends each player only what it can see, and PacketEvents
-# 2.14.0, which it needs, pinned to their Modrinth releases.
-if wants paper-antifreecam; then
-  fetch_mods servers/paper/plugins-antifreecam <<'PLUGINS'
-FPAntiFreeCam-1.5.31.jar https://cdn.modrinth.com/data/NodGIhss/versions/XKBQ5cRO/FPAntiFreeCam-1.5.31.jar 3156c73943a8758007425375582314f1d810f3766c32f33cc73ce9724c3e9adc2e093da4e210e8d1f31709795a310eba72bc2126f2efc19f08f4d42e2bdf3322
-packetevents-spigot-2.14.0.jar https://cdn.modrinth.com/data/HYKaKraK/versions/m78nFxYg/packetevents-spigot-2.14.0.jar 18a942cb55f64783a63b28deea2cebbbe782e5d6a1089f6700430e183bfbce0a45398a640ed0dff4361b55190dcf47017f2ca7788f4a5c8c9efad1f549a63fe3
-PLUGINS
 fi
 # Folia 26.2 build 7, its newest for 26.2.
 if wants folia; then

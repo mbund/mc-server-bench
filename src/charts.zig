@@ -56,10 +56,10 @@ pub const Panel = struct {
     top: ?f64 = null,
 };
 
-/// A fixed color for every server, so a server keeps its color in every chart. Eight hues that
+/// A fixed color for every server, so a server keeps its color in every chart. Seven hues that
 /// keep apart for every kind of color vision as neighbours, on light and dark pages alike. Lines
 /// cross, so their names at the line ends and the legend tell them apart, never color alone.
-const colors = [_][]const u8{ "#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767" };
+const colors = [_][]const u8{ "#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767" };
 
 comptime {
     if (std.enums.values(Server).len > colors.len) @compileError("every server needs a color of its own");
@@ -541,7 +541,7 @@ test "a name exactly a step below another settles there" {
     const Placed = struct { server: Server, x: f64, y: f64 };
     // As a report met them: the label a step below vanilla measures 12.9999 from it.
     const placed = [_]Placed{
-        .{ .server = .@"paper-antifreecam", .x = 224, .y = 462.39046183929696 },
+        .{ .server = .paper, .x = 224, .y = 462.39046183929696 },
         .{ .server = .pumpkin, .x = 298, .y = 481.7895210772604 },
         .{ .server = .@"fabric-optimized", .x = 298, .y = 494.7895210772604 },
         .{ .server = .vanilla, .x = 298, .y = 507.7895210772604 },
