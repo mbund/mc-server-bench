@@ -1,23 +1,24 @@
 //! Copies one tile of a pregenerated world into a square grid of copies, every chunk written to
 //! the world's own files as the server saved it, so runs where players spread far apart stream
 //! real terrain everywhere, from disk, without generating a world that large: generating real
-//! terrain takes the time of minutes per thousand chunks, and copying it far less.
+//! terrain takes the time of minutes per thousand chunks, and copying it far less. The copying is
+//! quick enough that CI keeps only the tile, which is small, and copies it out where it runs.
 //!
-//! The tile is the square of chunks around the origin a player's view fits in with a ring to
-//! spare, so a player in the middle of a copy sees only that copy. Vanilla's chunks record their
-//! own position, and those of their block entities and scheduled ticks, which every copy moves
-//! with it. Structure records are left as the tile had them, as the bench uses none, and entity
-//! and point of interest files are left out, as the worlds hold no entities and points of interest
-//! come back from the blocks. SteelMC keeps those positions relative to the chunk, so its copies
-//! are its saved chunks as they are, in other slots.
+//! The tile is a square of chunks around the origin well wider than a player's view, so a player
+//! in the middle of a copy sees only that copy. Vanilla's chunks record their own position, and
+//! those of their block entities and scheduled ticks, which every copy moves with it. Structure
+//! records are left as the tile had them, as the bench uses none, and entity and point of interest
+//! files are left out, as the worlds hold no entities and points of interest come back from the
+//! blocks. SteelMC keeps those positions relative to the chunk, so its copies are its saved chunks
+//! as they are, in other slots.
 
 const std = @import("std");
 const deflate = @import("deflate");
 const nbt = @import("nbt");
 
-/// Chunks along each side of the tile: a view of eight chunks either way and the chunk it is
-/// centred on, and a ring beyond, so the views of players in neighbouring copies never meet.
-pub const tile_chunks = 18;
+/// Chunks along each side of the tile: the square pregenerating covers, nearly twice a view of
+/// eight chunks either way, so the views of players in neighbouring copies never meet.
+pub const tile_chunks = 32;
 /// The tile's first chunk along each axis, so it is centred on the origin.
 pub const tile_start = -tile_chunks / 2;
 /// Copies either way of the tile along each axis: 23 by 23 copies, room for 512 players.
@@ -27,8 +28,13 @@ pub const spacing = tile_chunks * 16;
 
 pub const Format = enum { vanilla, steel };
 
-/// Turns the tile of the world in `directory` into the grid of copies, in place.
+/// Turns the tile of the world in `directory` into the grid of copies, in place, unless it has
+/// been already, which a file in the world's directory tells. Region files are written on every
+/// core, each by a writer of its own.
 pub fn tile(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, format: Format) !void {
+    const marker = try std.fs.path.join(allocator, &.{ directory, "tiled" });
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.access(io, marker, .{})) |_| return else |_| {}
     const dimension = switch (format) {
         .vanilla => try std.fs.path.join(allocator, &.{ directory, "world/dimensions/minecraft/overworld" }),
         .steel => try std.fs.path.join(allocator, &.{ directory, "saves/minecraft/worlds/overworld" }),
@@ -40,42 +46,78 @@ pub fn tile(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, for
     const region = try std.fs.path.join(allocator, &.{ dimension, "region" });
     const source = try Source.read(allocator, io, region, extension, format);
     const output = try std.fs.path.join(allocator, &.{ dimension, "region.tiled" });
-    const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, output) catch {};
     try cwd.createDirPath(io, output);
 
-    var writer: RegionWriter = try .init(allocator, format, source.version);
-    defer writer.deinit();
     // Every region file any copy reaches.
     const low = regionOf(tile_start - reach * tile_chunks);
     const high = regionOf(tile_start + (reach + 1) * tile_chunks - 1);
-    var count: usize = 0;
-    var region_x = low;
-    while (region_x <= high) : (region_x += 1) {
-        var region_z = low;
-        while (region_z <= high) : (region_z += 1) {
-            writer.begin();
-            for (0..32) |local_z| for (0..32) |local_x| {
-                const x = region_x * 32 + @as(i32, @intCast(local_x));
-                const z = region_z * 32 + @as(i32, @intCast(local_z));
-                const from = copyOf(x) orelse continue;
-                const from_z = copyOf(z) orelse continue;
-                const chunk = source.chunk(from.chunk, from_z.chunk) orelse return error.TileIncomplete;
-                try writer.add(local_x + local_z * 32, chunk, .{ x - from.chunk, z - from_z.chunk });
-                count += 1;
-            };
-            const name = try std.fmt.allocPrint(allocator, "{s}/r.{d}.{d}.{s}", .{ output, region_x, region_z, extension });
-            try cwd.writeFile(io, .{ .sub_path = name, .data = writer.finish() });
-        }
+    const side: u32 = @intCast(high - low + 1);
+    var work: Work = .{ .io = io, .source = &source, .output = output, .extension = extension, .low = low, .side = side };
+    const workers = @min(try std.Thread.getCpuCount(), side * side);
+    // The compressor allocates through a context only one thread may set at a time.
+    const writers = try allocator.alloc(RegionWriter, workers);
+    for (writers) |*writer| writer.* = try .init(std.heap.smp_allocator, format, source.version);
+    defer for (writers) |*writer| writer.deinit();
+    const results = try allocator.alloc(anyerror!void, workers);
+    const threads = try allocator.alloc(std.Thread, workers - 1);
+    for (threads, writers[1..], results[1..]) |*thread, *writer, *result| {
+        thread.* = try std.Thread.spawn(.{}, Work.run, .{ &work, writer, result });
     }
-    std.debug.assert(count == (2 * reach + 1) * (2 * reach + 1) * tile_chunks * tile_chunks);
+    work.run(&writers[0], &results[0]);
+    for (threads) |thread| thread.join();
+    for (results) |result| try result;
+    std.debug.assert(work.chunks.load(.monotonic) == (2 * reach + 1) * (2 * reach + 1) * tile_chunks * tile_chunks);
+
     try cwd.deleteTree(io, region);
     try cwd.rename(output, cwd, region, io);
     if (format == .vanilla) for ([_][]const u8{ "entities", "poi" }) |name| {
         try cwd.deleteTree(io, try std.fs.path.join(allocator, &.{ dimension, name }));
     };
-    std.log.info("tiled {d} chunks into {d} by {d} copies", .{ count, 2 * reach + 1, 2 * reach + 1 });
+    try cwd.writeFile(io, .{ .sub_path = marker, .data = "" });
+    std.log.info("tiled {d} chunks into {d} by {d} copies on {d} threads", .{ work.chunks.load(.monotonic), 2 * reach + 1, 2 * reach + 1, workers });
 }
+
+/// The region files of the grid, which the writers take one at a time.
+const Work = struct {
+    io: std.Io,
+    source: *const Source,
+    output: []const u8,
+    extension: []const u8,
+    /// The first region along each axis, and how many there are along each.
+    low: i32,
+    side: u32,
+    next: std.atomic.Value(u32) = .init(0),
+    chunks: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *Work, writer: *RegionWriter, result: *anyerror!void) void {
+        result.* = self.write(writer);
+    }
+
+    fn write(self: *Work, writer: *RegionWriter) !void {
+        var name: [std.fs.max_path_bytes]u8 = undefined;
+        while (true) {
+            const at = self.next.fetchAdd(1, .monotonic);
+            if (at >= self.side * self.side) return;
+            const region_x = self.low + @as(i32, @intCast(at % self.side));
+            const region_z = self.low + @as(i32, @intCast(at / self.side));
+            writer.begin();
+            var count: usize = 0;
+            for (0..32) |local_z| for (0..32) |local_x| {
+                const x = region_x * 32 + @as(i32, @intCast(local_x));
+                const z = region_z * 32 + @as(i32, @intCast(local_z));
+                const from = copyOf(x) orelse continue;
+                const from_z = copyOf(z) orelse continue;
+                const chunk = self.source.chunk(from.chunk, from_z.chunk) orelse return error.TileIncomplete;
+                try writer.add(local_x + local_z * 32, chunk, .{ x - from.chunk, z - from_z.chunk });
+                count += 1;
+            };
+            _ = self.chunks.fetchAdd(count, .monotonic);
+            const path = try std.fmt.bufPrint(&name, "{s}/r.{d}.{d}.{s}", .{ self.output, region_x, region_z, self.extension });
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = writer.finish() });
+        }
+    }
+};
 
 /// The region file a chunk coordinate falls in.
 fn regionOf(chunk: i32) i32 {
@@ -100,12 +142,23 @@ test "every copy of a chunk maps back to the tile" {
 
 /// A chunk of the tile as its region file held it.
 const Chunk = struct {
-    /// Vanilla: the compression type and the compressed NBT. SteelMC: the compressed chunk.
+    /// Vanilla: the NBT, decompressed once for every copy. SteelMC: the compressed chunk.
     data: []const u8,
     compression: u8 = 0,
     /// SteelMC: the chunk's status, from its region table.
     status: u8 = 0,
     timestamp: u32 = 0,
+    /// Vanilla: the ints in the NBT that hold positions, which each copy moves.
+    positions: []const Position = &.{},
+};
+
+/// An int in a vanilla chunk's NBT that a copy moves: by the copy's offset in chunks along an
+/// axis, times a scale, 1 for the chunk's own position and 16 for a block's.
+const Position = struct {
+    offset: u32,
+    value: i32,
+    axis: u1,
+    scale: i32,
 };
 
 /// The tile's chunks, read from the region files it spans.
@@ -116,6 +169,8 @@ const Source = struct {
 
     fn read(allocator: std.mem.Allocator, io: std.Io, region: []const u8, extension: []const u8, format: Format) !Source {
         var source: Source = .{ .chunks = @splat(null), .version = 0 };
+        var reader: ChunkReader = try .init(allocator);
+        defer reader.deinit();
         var region_x = regionOf(tile_start);
         while (region_x <= regionOf(tile_start + tile_chunks - 1)) : (region_x += 1) {
             var region_z = regionOf(tile_start);
@@ -128,7 +183,7 @@ const Source = struct {
                     if (regionOf(chunk_x) != region_x or regionOf(chunk_z) != region_z) continue;
                     const index: usize = @intCast(@mod(chunk_x, 32) + @mod(chunk_z, 32) * 32);
                     source.chunks[x + z * tile_chunks] = switch (format) {
-                        .vanilla => try vanillaChunk(bytes, index),
+                        .vanilla => if (try vanillaChunk(bytes, index)) |found| try reader.decode(allocator, found) else null,
                         .steel => try steelChunk(bytes, index, &source.version),
                     };
                 };
@@ -139,6 +194,54 @@ const Source = struct {
 
     fn chunk(self: *const Source, x: i32, z: i32) ?Chunk {
         return self.chunks[@intCast((x - tile_start) + (z - tile_start) * tile_chunks)];
+    }
+};
+
+/// Decompresses vanilla chunks and finds the positions in them.
+const ChunkReader = struct {
+    decoder: deflate.Decoder,
+    buffer: []u8,
+    nodes: []nbt.Node,
+    stack: []nbt.Frame,
+
+    fn init(allocator: std.mem.Allocator) !ChunkReader {
+        return .{
+            .decoder = try .init(allocator),
+            .buffer = try allocator.alloc(u8, 16 << 20),
+            .nodes = try allocator.alloc(nbt.Node, 1 << 18),
+            .stack = try allocator.alloc(nbt.Frame, 512),
+        };
+    }
+
+    fn deinit(self: *ChunkReader) void {
+        self.decoder.deinit();
+    }
+
+    /// The chunk with its NBT decompressed into memory of its own: its position, and the positions
+    /// of its block entities and scheduled ticks.
+    fn decode(self: *ChunkReader, allocator: std.mem.Allocator, chunk: Chunk) !Chunk {
+        const data = try allocator.dupe(u8, try self.decoder.decode(chunk.data, self.buffer));
+        const document = try nbt.scan_named(data, self.nodes, self.stack);
+        var positions: std.ArrayList(Position) = .empty;
+        try positions.append(allocator, try position(data, document.childNamed("xPos") orelse return error.InvalidChunk, 0, 1));
+        try positions.append(allocator, try position(data, document.childNamed("zPos") orelse return error.InvalidChunk, 1, 1));
+        for ([_][]const u8{ "block_entities", "block_ticks", "fluid_ticks" }) |name| {
+            const list = document.childNamed(name) orelse continue;
+            var entries = list.childIterator(document.nodes);
+            while (entries.next()) |entry| {
+                if (entry.tag != .compound) continue;
+                try positions.append(allocator, try position(data, entry.childNamed(document.nodes, "x") orelse return error.InvalidChunk, 0, 16));
+                try positions.append(allocator, try position(data, entry.childNamed(document.nodes, "z") orelse return error.InvalidChunk, 1, 16));
+            }
+        }
+        var decoded = chunk;
+        decoded.data = data;
+        decoded.positions = positions.items;
+        return decoded;
+    }
+
+    fn position(data: []const u8, node: nbt.Node, axis: u1, scale: i32) !Position {
+        return .{ .offset = @intCast(node.payload.ptr - data.ptr), .value = try node.int(), .axis = axis, .scale = scale };
     }
 };
 
@@ -181,11 +284,9 @@ const RegionWriter = struct {
     version: u16,
     bytes: std.ArrayList(u8) = .empty,
     encoder: deflate.Encoder,
-    decoder: deflate.Decoder,
+    /// A copy of a chunk's NBT, moved.
     nbt_buffer: []u8,
     compressed: []u8,
-    nodes: []nbt.Node,
-    stack: []nbt.Frame,
 
     fn init(allocator: std.mem.Allocator, format: Format, version: u16) !RegionWriter {
         return .{
@@ -193,17 +294,16 @@ const RegionWriter = struct {
             .format = format,
             .version = version,
             .encoder = try .init(allocator, 6),
-            .decoder = try .init(allocator),
             .nbt_buffer = try allocator.alloc(u8, 16 << 20),
             .compressed = try allocator.alloc(u8, 17 << 20),
-            .nodes = try allocator.alloc(nbt.Node, 1 << 18),
-            .stack = try allocator.alloc(nbt.Frame, 512),
         };
     }
 
     fn deinit(self: *RegionWriter) void {
         self.encoder.deinit();
-        self.decoder.deinit();
+        self.allocator.free(self.nbt_buffer);
+        self.allocator.free(self.compressed);
+        self.bytes.deinit(self.allocator);
     }
 
     fn header(self: *const RegionWriter) usize {
@@ -227,7 +327,7 @@ const RegionWriter = struct {
         const sector: u32 = @intCast(self.bytes.items.len / 4096);
         switch (self.format) {
             .vanilla => {
-                const moved = try self.move(chunk.data, copy);
+                const moved = try self.move(chunk, copy);
                 try self.bytes.ensureUnusedCapacity(self.allocator, moved.len + 5 + 4096);
                 var length: [4]u8 = undefined;
                 std.mem.writeInt(u32, &length, @intCast(moved.len + 1), .big);
@@ -261,29 +361,12 @@ const RegionWriter = struct {
         return self.bytes.items;
     }
 
-    /// A vanilla chunk moved along each axis: its position, and the positions of its block entities
-    /// and scheduled ticks, recompressed.
-    fn move(self: *RegionWriter, compressed: []const u8, copy: [2]i32) ![]const u8 {
-        const data = try self.decoder.decode(compressed, self.nbt_buffer);
-        const document = try nbt.scan_named(data, self.nodes, self.stack);
-        try shift(document.childNamed("xPos") orelse return error.InvalidChunk, copy[0]);
-        try shift(document.childNamed("zPos") orelse return error.InvalidChunk, copy[1]);
-        for ([_][]const u8{ "block_entities", "block_ticks", "fluid_ticks" }) |name| {
-            const list = document.childNamed(name) orelse continue;
-            var entries = list.childIterator(document.nodes);
-            while (entries.next()) |entry| {
-                if (entry.tag != .compound) continue;
-                try shift(entry.childNamed(document.nodes, "x") orelse return error.InvalidChunk, copy[0] * 16);
-                try shift(entry.childNamed(document.nodes, "z") orelse return error.InvalidChunk, copy[1] * 16);
-            }
-        }
+    /// A vanilla chunk moved along each axis: its NBT with every position moved, compressed.
+    fn move(self: *RegionWriter, chunk: Chunk, copy: [2]i32) ![]const u8 {
+        if (chunk.data.len > self.nbt_buffer.len) return error.ChunkTooLarge;
+        const data = self.nbt_buffer[0..chunk.data.len];
+        @memcpy(data, chunk.data);
+        for (chunk.positions) |at| std.mem.writeInt(i32, data[at.offset..][0..4], at.value + copy[at.axis] * at.scale, .big);
         return self.encoder.encode(data, self.compressed);
     }
 };
-
-/// Adds to an int in the NBT it was scanned from.
-fn shift(node: nbt.Node, by: i32) !void {
-    const value = try node.int();
-    const bytes: *[4]u8 = @constCast(node.payload[0..4]);
-    std.mem.writeInt(i32, bytes, value + by, .big);
-}

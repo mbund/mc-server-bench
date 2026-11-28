@@ -360,19 +360,6 @@ jobs:
           terrain: wide
           needs: ${{ toJSON(needs) }}
 
-  import-tiled:
-    needs: [terrain-tiled, build-lightning-rod]
-    runs-on: ubuntu-26.04
-    outputs:
-      key: ${{ steps.world.outputs.key }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: world
-        uses: ./.github/actions/lightning-rod-world
-        with:
-          terrain: tiled
-          needs: ${{ toJSON(needs) }}
-
   steel-real:
     needs: [harness, build-steel]
     runs-on: ubuntu-26.04
@@ -476,7 +463,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   spread-tiled:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-tiled, import-tiled, steel-tiled]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-tiled, steel-tiled]
     runs-on: ubuntu-26.04
     timeout-minutes: 360
     steps:

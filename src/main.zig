@@ -85,6 +85,7 @@ pub fn main(init: std.process.Init) !void {
         return stdout.interface.flush();
     }
     if (std.mem.eql(u8, verb, "bots")) return bots(allocator, init.io, settings);
+    if (std.mem.eql(u8, verb, "tile")) return tileWorld(allocator, init.io, settings);
     if (std.mem.eql(u8, verb, "pregen")) {
         return pregen(allocator, init.io, try std.process.currentPathAlloc(init.io, allocator), settings);
     }
@@ -131,6 +132,8 @@ fn usage() error{InvalidArguments} {
         \\                                    print what decides the world pregen makes, which CI keys it on
         \\  bench pregen [--server=vanilla|steel] [--terrain=flat|real|wide] [--radius=<chunks>] [--dimension=<name>]
         \\                                    generate a world runs start from, or add a dimension to it
+        \\  bench tile [--server=vanilla|steel]
+        \\                                    copy the tile of a pregenerated tiled world out into its grid, unless it is already
         \\servers: vanilla lightning-rod pumpkin steel paper folia fabric-optimized
         \\scenarios: idle wander spread explore build cows warp
         \\options: --warmup=<s> --seconds=<s> --server-cpus=<list> --bot-cpus=<list>
@@ -1353,6 +1356,20 @@ fn pregen(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: 
         .radius = settings.radius,
         .dimension = settings.dimension,
         .cpus = settings.server_cpus.?,
+    });
+    const world = try std.fs.path.join(allocator, &.{ directory, kind.worldPaths()[0] });
+    std.log.info("world of {d:.0} MB in {s}", .{ megabytes(try diskUsage(allocator, io, world)), world });
+}
+
+/// Copies a server's pregenerated tile out into the grid of a tiled world, in place, and reports
+/// its size.
+fn tileWorld(allocator: std.mem.Allocator, io: std.Io, settings: Settings) !void {
+    const kind = settings.server orelse .vanilla;
+    const directory = try server_module.Terrain.tiled.directory(allocator, @tagName(kind));
+    try @import("tile.zig").tile(allocator, io, directory, switch (kind) {
+        .vanilla => .vanilla,
+        .steel => .steel,
+        else => return usage(),
     });
     const world = try std.fs.path.join(allocator, &.{ directory, kind.worldPaths()[0] });
     std.log.info("world of {d:.0} MB in {s}", .{ megabytes(try diskUsage(allocator, io, world)), world });

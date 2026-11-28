@@ -86,18 +86,18 @@ pub const Terrain = enum {
     /// Stone and grass far enough out for the views of 256 players spread apart, which reach about
     /// 2750 blocks out.
     wide,
-    /// Vanilla's terrain from the bench's seed, structures and all, a tile a view across copied
+    /// Vanilla's terrain from the bench's seed, structures and all, a tile of 32 by 32 chunks copied
     /// into a grid of 23 by 23 copies, so 512 players spread apart each stream real terrain of
     /// their own without generating a world that large.
     tiled,
 
-    /// Chunks out from the origin that pregenerating covers. A tiled world is generated around the
-    /// origin, a forceload tile either way, and its tile copied out from there.
+    /// Chunks out from the origin that pregenerating covers. A tiled world is generated as its tile
+    /// alone, which is copied out where it runs.
     pub fn radius(terrain: Terrain) i32 {
         return switch (terrain) {
             .flat, .real => 64,
             .wide => 176,
-            .tiled => 16,
+            .tiled => @import("tile.zig").tile_chunks / 2,
         };
     }
 

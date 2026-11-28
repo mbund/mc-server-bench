@@ -20,6 +20,13 @@ inputs:
 runs:
   using: composite
   steps:
+    # The tiled grids, about 16 GB, and a run's copy of one take more than a runner has free, so
+    # the toolchains its image comes with, which the bench never uses, make room.
+    - if: inputs.terrain == 'tiled'
+      shell: bash
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+        df -h /
     - uses: actions/setup-java@v6
       with:
         distribution: temurin
@@ -66,7 +73,9 @@ runs:
         path: servers/build/worlds/${{ inputs.terrain }}/vanilla
         key: ${{ fromJSON(inputs.needs)[format('terrain-{0}', inputs.terrain)].outputs.key }}
         fail-on-cache-miss: true
-    - uses: actions/cache/restore@v5
+    # A tiled world is kept as its tile, copied out below, where Lightning Rod imports its own.
+    - if: inputs.terrain != 'tiled'
+      uses: actions/cache/restore@v5
       with:
         path: |
           servers/build/worlds/${{ inputs.terrain }}/lightning-rod
@@ -80,6 +89,9 @@ runs:
           servers/build/worlds/${{ inputs.terrain }}/steel.version
         key: ${{ fromJSON(inputs.needs)[format('steel-{0}', inputs.terrain)].outputs.key }}
         fail-on-cache-miss: true
+    - if: inputs.terrain == 'tiled'
+      shell: bash
+      run: ./setup.sh tile
     - shell: bash
       run: MC_SERVER_BENCH_BUILT=1 "scenarios/${{ inputs.scenario }}.sh" --terrain=${{ inputs.terrain }} --repeat=${{ inputs.repeat }}
     - uses: actions/upload-artifact@v7

@@ -4,7 +4,8 @@
 # after a terrain only that world for one server family, which CI makes once in jobs of their own
 # and shares with the rest.
 # Usage: ./setup.sh [vanilla|lightning-rod|pumpkin|steel|paper|folia|fabric-optimized|bench
-#                   |terrain-<terrain>|import-<terrain>|steel-<terrain>]..., with terrains real, flat, wide and tiled
+#                   |terrain-<terrain>|import-<terrain>|steel-<terrain>|tile]..., with terrains real, flat, wide and tiled,
+#                   though Lightning Rod imports its tiled world only with `tile`
 set -euo pipefail
 cd "$(dirname "$0")"
 # The flake's lock pins every toolchain, so local builds happen inside its shell. CI installs the
@@ -13,7 +14,7 @@ if [ -z "${MC_SERVER_BENCH_SHELL:-}" ]; then exec nix develop --command "$0" "$@
 root=$PWD
 build=$root/servers/build
 mkdir -p "$build/versions"
-targets=" ${*:-bench vanilla lightning-rod pumpkin steel paper folia fabric-optimized terrain-real terrain-flat terrain-wide terrain-tiled import-real import-flat import-wide import-tiled steel-real steel-flat steel-wide steel-tiled} "
+targets=" ${*:-bench vanilla lightning-rod pumpkin steel paper folia fabric-optimized terrain-real terrain-flat terrain-wide terrain-tiled import-real import-flat import-wide steel-real steel-flat steel-wide steel-tiled tile} "
 wants() {
   for name in "$@"; do [[ $targets == *" $name "* ]] && return 0; done
   return 1
@@ -95,7 +96,7 @@ import_world() {
   "$build/world-import/bin/world-import" --input "$build/worlds/$1/vanilla/world" --output "$output" --skip-unsupported --prewarm
   cp "$build/versions/lightning-rod" "$output.version"
 }
-for terrain in real flat wide tiled; do
+for terrain in real flat wide; do
   if wants "import-$terrain"; then import_world "$terrain"; fi
 done
 
@@ -145,6 +146,20 @@ steel_world() {
 for terrain in real flat wide tiled; do
   if wants "steel-$terrain"; then steel_world "$terrain"; fi
 done
+
+# The tiled worlds runs read: vanilla's and SteelMC's tiles copied out into their grids in place,
+# and Lightning Rod's imported from vanilla's grid. CI keeps only the tiles, which are small, and
+# `tile` makes the grids in the job that runs on them.
+if wants tile; then
+  [ -x zig-out/bin/bench ] || zig build -Drelease "$cpu"
+  pregenerate vanilla tiled
+  steel_world tiled
+  # A grid copied out from a new tile takes a new import.
+  if [ ! -e "$build/worlds/tiled/vanilla/tiled" ]; then rm -rf "$build/worlds/tiled/lightning-rod"; fi
+  ./zig-out/bin/bench tile --server=vanilla
+  ./zig-out/bin/bench tile --server=steel
+  import_world tiled
+fi
 
 # Downloads a list of `file url sha512` lines into a directory, each checked against the hash
 # Modrinth publishes.
