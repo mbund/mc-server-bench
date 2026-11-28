@@ -187,8 +187,6 @@ pub const Options = struct {
     generating: bool = false,
     /// Whether sessions are encrypted.
     encryption: bool = true,
-    /// The warp scenario, which needs every server to simulate the same mobs with no one online.
-    warp: bool = false,
 };
 
 /// A tick report, as vanilla's `tick query` prints it.
@@ -716,15 +714,39 @@ fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !voi
         cwd.access(io, target, .{}) catch return error.MissingPaperSetup;
         try cwd.symLink(io, target, try std.fs.path.join(allocator, &.{ options.directory, name }), .{ .is_directory = true });
     }
-    // With no one online, Paper ticks every animal outside activation range inactively, without
-    // its movement or collisions, which vanilla runs. In the warp, where no one is, animals stay
-    // active so it simulates the same cows as the rest. A range of 0 keeps them active, and the
-    // settings left out keep their defaults.
-    if (options.warp) try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "spigot.yml" }), .data =
+    // Paper and Folia simulate what vanilla does, faster, except for a few settings, on by
+    // default, that skip or change the simulation itself, which each are set back to vanilla's:
+    // - Entities beyond an activation range of a player, 16 blocks for items and 32 for animals,
+    //   tick inactive: no movement, collisions or merging, only their age. A range of 0 keeps
+    //   every kind active, as vanilla ticks every entity in a ticking chunk.
+    // - Animals and monsters are sent to players 96 blocks out, short of vanilla's 160 and 128,
+    //   which the view distance caps at 128. Items and players already go as far as vanilla's.
+    // - An entity pushes at most 8 others a tick, where vanilla pushes every one it touches.
+    // - A chunk no one holds stays loaded 10 seconds longer than vanilla keeps it.
+    // Everything else Paper changes keeps vanilla's simulation, and the settings left out keep
+    // their defaults.
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "spigot.yml" }), .data =
         \\world-settings:
         \\  default:
         \\    entity-activation-range:
         \\      animals: 0
+        \\      monsters: 0
+        \\      raiders: 0
+        \\      misc: 0
+        \\      water: 0
+        \\      villagers: 0
+        \\      flying-monsters: 0
+        \\    entity-tracking-range:
+        \\      animals: 160
+        \\      monsters: 128
+        \\
+    });
+    try cwd.createDirPath(io, try std.fs.path.join(allocator, &.{ options.directory, "config" }));
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "config", "paper-world-defaults.yml" }), .data =
+        \\collisions:
+        \\  max-entity-collisions: 2147483647
+        \\chunks:
+        \\  delay-chunk-unloads-by: 0s
         \\
     });
     // Paper and Folia send each player at most 75 chunks a second and load at most 100, which,
