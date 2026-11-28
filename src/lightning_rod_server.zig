@@ -94,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
 const Farm = struct {
     pub const id = "mc_server_bench:farm";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { chunks: *Chunks, mobs: *vanilla.Mobs, domains: *Domains, worlds: *vanilla.VanillaWorlds, tick_rate: *lightning_rod.TickRate };
+    pub const Dependencies = struct { chunks: *Chunks, mobs: *vanilla.Mobs, cow: *vanilla.Cow, domains: *Domains, worlds: *vanilla.VanillaWorlds, tick_rate: *lightning_rod.TickRate };
 
     deps: Dependencies,
     ticks: u64 = 0,
@@ -131,7 +131,7 @@ const Farm = struct {
                     while (z <= farm.chunk_max[1]) : (z += 1) if (!self.deps.domains.ticks(.{ .world = world, .x = x, .z = z })) return;
                 }
                 // As /summon does: facing south, with the spawn a mob finalizes.
-                for (0..farm.cows) |index| _ = try self.deps.mobs.spawn(.{ .species = .cow, .world = world, .position = farm.cowPosition(index), .yaw = 0 });
+                for (0..farm.cows) |index| _ = try self.deps.mobs.spawn(.{ .species = self.deps.cow.species, .world = world, .position = farm.cowPosition(index), .yaw = 0 });
                 try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config.farm_built_file, .data = "built\n" });
                 self.stage = .built;
             },
@@ -335,7 +335,7 @@ const Items = struct {
 const Cows = struct {
     pub const id = "mc_server_bench:cows";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { mobs: *vanilla.Mobs, players: *Players };
+    pub const Dependencies = struct { mobs: *vanilla.Mobs, cow: *vanilla.Cow, players: *Players };
 
     deps: Dependencies,
     ticks: u64 = 0,
@@ -364,7 +364,7 @@ const Cows = struct {
             self.world = player.world;
         }
         // As /summon does: facing south, with the spawn a mob finalizes.
-        for (self.spawned..wanted) |index| _ = try self.deps.mobs.spawn(.{ .species = .cow, .world = self.world, .position = config.cowPosition(index, self.centre.?), .yaw = 0 });
+        for (self.spawned..wanted) |index| _ = try self.deps.mobs.spawn(.{ .species = self.deps.cow.species, .world = self.world, .position = config.cowPosition(index, self.centre.?), .yaw = 0 });
         self.spawned = wanted;
     }
 };
