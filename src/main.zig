@@ -1283,6 +1283,7 @@ test {
     _ = @import("tile.zig");
     _ = @import("session_server.zig");
     _ = @import("items.zig");
+    _ = @import("charts.zig");
 }
 
 test "thread times cover the threads of a process" {

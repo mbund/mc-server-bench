@@ -9,7 +9,8 @@ const config = @import("config.zig");
 
 const Server = server_module.Kind;
 
-pub const Scale = enum { log, linear };
+/// A log scale with a line at every power of ten, or of two, or a linear one.
+pub const Scale = enum { log, log2, linear };
 
 pub const Measure = struct {
     title: []const u8,
@@ -28,8 +29,8 @@ pub const measures = [_]Measure{
     .{ .title = "CPU time per tick", .unit = "ms", .path = &.{ "window", "cpu_ms_per_tick" } },
     .{ .title = "Mean tick time (mspt)", .unit = "ms", .path = &.{ "window", "mspt", "mean_ms" }, .reported = true, .limit = .{ .value = config.limits.mspt, .label = "tick budget" } },
     .{ .title = "Received per player", .unit = "KB/s", .path = &.{ "window", "received_kb_per_s_per_player" } },
-    // Memory reads against the machine's, up to all of it.
-    .{ .title = "Peak memory", .unit = "GB", .path = &.{"peak_rss_mb"}, .factor = 1.0 / 1024.0 },
+    // Memory reads against the machine's, up to all of it, doubling at every line.
+    .{ .title = "Peak memory", .unit = "GB", .path = &.{"peak_rss_mb"}, .factor = 1.0 / 1024.0, .scale = .log2 },
     .{ .title = "Action acknowledged p99", .unit = "ms", .path = &.{ "window", "action_p99_ms" }, .limit = .{ .value = config.limits.action_p99_ms, .label = "limit" } },
 };
 
@@ -115,7 +116,11 @@ fn legend(writer: *std.Io.Writer, panels: []const Panel) !void {
 
 fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f64, axis: []const u8, counts: []const u64, panel: Panel) !void {
     const linear = panel.measure.scale == .linear;
-    try writer.print("<text class=\"t1 panel\" x=\"{d:.1}\" y=\"{d:.1}\">{s} ({s}{s})</text>\n", .{ x, y + 16, panel.measure.title, panel.measure.unit, if (linear) "" else ", log scale" });
+    try writer.print("<text class=\"t1 panel\" x=\"{d:.1}\" y=\"{d:.1}\">{s} ({s}{s})</text>\n", .{ x, y + 16, panel.measure.title, panel.measure.unit, switch (panel.measure.scale) {
+        .linear => "",
+        .log => ", log scale",
+        .log2 => ", log scale, doubling",
+    } });
     const left = x + plot_left;
     const right = x + panel_width - plot_right;
     const top = y + plot_top;
@@ -140,14 +145,15 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
         maximum = @max(maximum, threshold.value);
     }
     if (panel.top) |reach| maximum = @max(maximum, reach);
-    const range: Range = if (linear) .linear(maximum) else if (panel.top != null) .logTo(minimum, maximum) else .log(minimum, maximum);
+    const base: f64 = if (panel.measure.scale == .log2) 2 else 10;
+    const range: Range = if (linear) .linear(maximum) else if (panel.top != null) .logTo(base, minimum, maximum) else .log(base, minimum, maximum);
     const scale = struct {
         fn at(value: f64, r: Range, t: f64, b: f64) f64 {
             return b - r.fraction(value) * (b - t);
         }
     }.at;
 
-    // A recessive line at every decade, or every step of a linear scale, labelled.
+    // A recessive line at every power of the scale's base, or every step of a linear one, labelled.
     var mark_label: [32]u8 = undefined;
     var mark = range.first();
     while (mark <= range.high * (1 + 1e-9)) : (mark = range.next(mark)) {
@@ -216,26 +222,28 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
     }
 }
 
-/// Where values sit on a panel: from the decade `low` to the decade `high` on a log scale, or from
-/// nothing to `high` in even steps on a linear one.
+/// Where values sit on a panel: from the power of `base` at `low` to the one at `high` on a log
+/// scale, or from nothing to `high` in even steps on a linear one.
 const Range = struct {
     scale: Scale,
     low: f64,
     high: f64,
     step: f64 = 0,
+    base: f64 = 10,
 
-    fn log(minimum: f64, maximum: f64) Range {
-        const low = @floor(std.math.log10(minimum));
-        var high = @ceil(std.math.log10(maximum));
+    fn log(base: f64, minimum: f64, maximum: f64) Range {
+        const low = @floor(std.math.log(f64, base, minimum));
+        var high = @ceil(std.math.log(f64, base, maximum));
         if (high <= low) high = low + 1;
-        return .{ .scale = .log, .low = std.math.pow(f64, 10, low), .high = std.math.pow(f64, 10, high) };
+        return .{ .scale = .log, .low = std.math.pow(f64, base, low), .high = std.math.pow(f64, base, high), .base = base };
     }
 
-    /// From the decade below `minimum` to `maximum` itself, as memory reads up to the machine's.
-    fn logTo(minimum: f64, maximum: f64) Range {
-        var low = std.math.pow(f64, 10, @floor(std.math.log10(minimum)));
-        if (low >= maximum) low /= 10;
-        return .{ .scale = .log, .low = low, .high = maximum };
+    /// From the power of `base` below `minimum` to `maximum` itself, as memory reads up to the
+    /// machine's.
+    fn logTo(base: f64, minimum: f64, maximum: f64) Range {
+        var low = std.math.pow(f64, base, @floor(std.math.log(f64, base, minimum)));
+        if (low >= maximum) low /= base;
+        return .{ .scale = .log, .low = low, .high = maximum, .base = base };
     }
 
     /// Steps of 1, 2 or 5 times a power of ten, about eight of them to the top.
@@ -247,7 +255,7 @@ const Range = struct {
     /// How far up the panel a value sits, from 0 at the bottom to 1 at the top.
     fn fraction(range: Range, value: f64) f64 {
         return switch (range.scale) {
-            .log => (std.math.log10(value) - std.math.log10(range.low)) / (std.math.log10(range.high) - std.math.log10(range.low)),
+            .log, .log2 => (std.math.log10(value) - std.math.log10(range.low)) / (std.math.log10(range.high) - std.math.log10(range.low)),
             .linear => value / range.high,
         };
     }
@@ -258,14 +266,14 @@ const Range = struct {
 
     fn next(range: Range, mark: f64) f64 {
         return switch (range.scale) {
-            .log => mark * 10,
+            .log, .log2 => mark * range.base,
             .linear => mark + range.step,
         };
     }
 
     fn label(range: Range, buffer: []u8, mark: f64) []const u8 {
         return switch (range.scale) {
-            .log => decadeLabel(buffer, @intFromFloat(@round(std.math.log10(mark)))),
+            .log, .log2 => if (range.base == 10) decadeLabel(buffer, @intFromFloat(@round(std.math.log10(mark)))) else std.fmt.bufPrint(buffer, "{d}", .{mark}) catch "?",
             .linear => std.fmt.bufPrint(buffer, "{d}", .{rounded(mark)}) catch "?",
         };
     }
@@ -291,14 +299,34 @@ test "memory on a machine of 15.6 GB reads in steps of 2 GB up to 16" {
 }
 
 test "memory on a machine of 15.6 GB reads on a log scale up to 15.6, not the next decade" {
-    const range: Range = .logTo(0.14, 15.6);
+    const range: Range = .logTo(10, 0.14, 15.6);
     try std.testing.expectEqual(@as(f64, 0.1), range.low);
     try std.testing.expectEqual(@as(f64, 15.6), range.high);
     try std.testing.expectEqual(@as(f64, 1), range.fraction(15.6));
 }
 
+
+test "memory on a machine of 15.6 GB reads doubling from a power of two up to 15.6" {
+    const range: Range = .logTo(2, 0.14, 15.6);
+    try std.testing.expectEqual(@as(f64, 0.125), range.low);
+    try std.testing.expectEqual(@as(f64, 15.6), range.high);
+    var buffer: [32]u8 = undefined;
+    var labels: [8][]const u8 = undefined;
+    var count: usize = 0;
+    var mark = range.first();
+    while (mark <= range.high) : (mark = range.next(mark)) {
+        labels[count] = try std.testing.allocator.dupe(u8, range.label(&buffer, mark));
+        count += 1;
+    }
+    defer for (labels[0..count]) |text| std.testing.allocator.free(text);
+    try std.testing.expectEqual(@as(usize, 7), count);
+    try std.testing.expectEqualStrings("0.125", labels[0]);
+    try std.testing.expectEqualStrings("1", labels[3]);
+    try std.testing.expectEqualStrings("8", labels[6]);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), range.fraction(@sqrt(0.125 * 15.6)), 1e-9);
+}
 test "a limit beyond every result still lies within a log range" {
-    const range: Range = .log(0.3, 250);
+    const range: Range = .log(10, 0.3, 250);
     try std.testing.expect(range.fraction(250) <= 1 and range.fraction(0.3) >= 0);
     try std.testing.expectEqual(@as(f64, 0.1), range.low);
     try std.testing.expectEqual(@as(f64, 1000), range.high);
