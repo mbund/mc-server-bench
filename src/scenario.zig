@@ -10,9 +10,8 @@ const tile = @import("tile.zig");
 
 /// The view distance bots ask for and servers are configured with.
 pub const view_distance = config.view_distance;
-/// Blocks per tick of creative flight and walking.
+/// Blocks per tick of creative flight.
 const flight_speed = 1.0;
-const walk_speed = 0.215;
 const travel_speed = 0.5;
 /// The height flying bots fly at, above every peak vanilla generates, so no terrain is in their
 /// way.
@@ -30,8 +29,8 @@ const golden_angle = std.math.pi * (3 - @sqrt(5.0));
 pub const Kind = enum {
     /// Everyone hovers still above spawn, at a spot of their own.
     idle,
-    /// Everyone moves at walking speed at random near spawn, in sight of the others, in flight so
-    /// no terrain is in their way, from a spot of their own.
+    /// Everyone is moved to a spot of their own on the ground near spawn, then walks about
+    /// as BotMark's bots do, in sight of the others.
     wander,
     /// Everyone flies to a spot of their own, far from the others, and stays there.
     spread,
@@ -69,7 +68,7 @@ pub const Kind = enum {
     pub fn description(kind: Kind) []const u8 {
         return switch (kind) {
             .idle => "Everyone is moved to a spot of their own above spawn, two blocks from the next, and hovers there.",
-            .wander => "Everyone is moved to a spot of their own above spawn, then flies at walking speed at random within 24 blocks of spawn, in sight of each other.",
+            .wander => "Everyone is moved to a spot of their own on the ground near spawn, then gets about as Pumpkin's BotMark has its bots do: walking a few blocks at a time on the terrain in random directions, jumping, looking around, swinging an arm now and then and chatting every 8 to 12 seconds, within 24 blocks of spawn, in sight of each other.",
             .spread => "Everyone is moved to a spot of their own, far enough apart that views never overlap, and hovers there.",
             .explore => "Everyone flies back and forth across the pregenerated world at 20 blocks a second, so servers load and send terrain from disk.",
             .build => "Everyone places or breaks a block every tick at a spot of their own near spawn.",
@@ -133,7 +132,8 @@ test "a full view is the chunks vanilla tracks" {
 /// above the terrain took minutes a step and measured nothing.
 pub fn startSpot(configuration: bot_module.Configuration, bot: *const Bot, count: usize) ?[3]f64 {
     return switch (configuration.kind) {
-        .idle, .wander => spot(bot),
+        .idle => spot(bot),
+        .wander => groundSpot(bot),
         .spread => spreadSpot(bot, configuration.terrain),
         .explore => .{ bot.home()[0], cruise_altitude, bot.home()[2] },
         .build => buildTarget(bot, count),
@@ -169,32 +169,228 @@ fn still(bot: *Bot) !void {
     if ((bot.ticks + bot.index) % 20 == 0) try bot.move(false);
 }
 
-/// The bot's own spot above spawn, where idle bots hover and wandering bots set out from.
+/// The bot's own spot above spawn, where idle bots hover.
 fn spot(bot: *const Bot) [3]f64 {
     var at = config.spotPosition(bot.index, bot.home(), spot_spacing);
     at[1] = cruise_altitude;
     return at;
 }
 
+/// The bot's own spot near spawn on the ground, where wandering bots set out from, once it knows
+/// the ground there, which the chunks around spawn it is sent as it joins show.
+fn groundSpot(bot: *const Bot) ?[3]f64 {
+    var at = spot(bot);
+    at[1] = groundUnder(bot, at) orelse return null;
+    return at;
+}
+
+/// Whether the server can move the bot to where its scenario starts: for a wandering bot, once
+/// it knows the ground there. The bench asks from its own thread while the bots fill in the
+/// ground, each chunk of which is published whole.
+pub fn readyToStart(configuration: bot_module.Configuration, bot: *const Bot) bool {
+    return configuration.kind != .wander or groundSpot(bot) != null;
+}
+
 fn idle(bot: *Bot) !void {
     if (try arrive(bot, spot(bot), true)) try still(bot);
 }
 
+/// How a wandering bot gets about, as Pumpkin's BotMark has its bots do, with its timings in
+/// ticks and its physics: walks of 20 to 60 ticks in a random direction with pauses of 20 to 80
+/// between, jumping at random as it goes, turning its head smoothly toward where it walks and
+/// looking around as it stands, swinging its arm now and then and saying something in chat every
+/// 150 to 250 ticks. It tells the server only what changed, as BotMark's do. Unlike BotMark's, it
+/// walks on the ground the server sent rather than a level at spawn's height, stopped by what is
+/// higher than it can step onto, and turns back toward spawn from past `wander_radius`.
+pub const Walk = struct {
+    velocity: [3]f64 = @splat(0),
+    walking: bool = false,
+    walk_ticks: u32 = 0,
+    walk_cooldown: u32 = 0,
+    /// Where it walks, as x and z.
+    direction: [2]f64 = @splat(0),
+    jump_cooldown: u32 = 0,
+    /// A turn of the head, as yaw and pitch, from where it looked to where it will, and how far
+    /// through it is.
+    turn_from: [2]f32 = @splat(0),
+    turn_to: [2]f32 = @splat(0),
+    turned: f32 = 1,
+    turn_cooldown: u32 = 0,
+    swing_cooldown: u32 = 0,
+    chat_cooldown: u32 = 0,
+    /// What the server was last told.
+    sent_position: [3]f64 = @splat(0),
+    sent_look: [2]f32 = @splat(0),
+    sent_ground: bool = false,
+    since_sent: u32 = 0,
+};
+
+/// BotMark's message.
+const chat_message = "Please do not spam!";
+/// The most a player walks up without jumping.
+const step_height = 0.6;
+/// Half a player's width.
+const player_half_width = 0.3;
+
 fn wander(bot: *Bot) !void {
     if (bot.counters.get(.arrived_ns) == 0) {
-        _ = try arrive(bot, spot(bot), true);
+        // On the ground at its spot, where the server moved it.
+        _ = try arrive(bot, groundSpot(bot) orelse return still(bot), false);
         return;
     }
+    const walk = &bot.walk;
     const random = bot.random.random();
-    if (bot.ticks % 40 == 0) bot.heading = random.float(f64) * std.math.tau;
-    const dx = bot.position[0] - bot.home()[0];
-    const dz = bot.position[2] - bot.home()[2];
-    // Past the edge, head back toward spawn.
-    if (dx * dx + dz * dz > wander_radius * wander_radius) bot.heading = std.math.atan2(-dz, -dx);
-    bot.position[0] += @cos(bot.heading) * walk_speed;
-    bot.position[2] += @sin(bot.heading) * walk_speed;
-    bot.yaw = yawOf(bot.heading);
-    try bot.move(true);
+    if (walk.chat_cooldown == 0) {
+        try bot.chat(chat_message);
+        walk.chat_cooldown = between(random, 150, 250);
+    } else walk.chat_cooldown -= 1;
+    if (walk.swing_cooldown == 0) {
+        if (random.float(f64) < 0.01) {
+            try bot.swing();
+            walk.swing_cooldown = between(random, 20, 40);
+        }
+    } else walk.swing_cooldown -= 1;
+    steer(bot);
+    turn(bot);
+    physics(bot);
+    try sync(bot);
+}
+
+/// A whole number from `low` up to but not including `high`.
+fn between(random: std.Random, low: u32, high: u32) u32 {
+    return low + random.uintLessThan(u32, high - low);
+}
+
+fn within(random: std.Random, low: f64, high: f64) f64 {
+    return low + random.float(f64) * (high - low);
+}
+
+/// Walks on or stands, jumping now and then as it walks.
+fn steer(bot: *Bot) void {
+    const walk = &bot.walk;
+    const random = bot.random.random();
+    if (walk.walking) {
+        const acceleration: f64 = if (bot.on_ground) 0.08 else 0.02;
+        walk.velocity[0] += walk.direction[0] * acceleration;
+        walk.velocity[2] += walk.direction[1] * acceleration;
+        if (walk.jump_cooldown == 0 and bot.on_ground and random.float(f64) < 0.04) {
+            walk.velocity[1] = 0.42;
+            bot.on_ground = false;
+            walk.jump_cooldown = between(random, 15, 40);
+        } else if (walk.jump_cooldown > 0) walk.jump_cooldown -= 1;
+        walk.walk_ticks -|= 1;
+        if (walk.walk_ticks == 0) {
+            walk.walking = false;
+            walk.walk_cooldown = between(random, 20, 80);
+        }
+        return;
+    }
+    if (walk.walk_cooldown == 0) {
+        var angle = within(random, -std.math.pi, std.math.pi);
+        // Past the edge, back toward spawn.
+        const dx = bot.home()[0] - bot.position[0];
+        const dz = bot.home()[2] - bot.position[2];
+        if (dx * dx + dz * dz > wander_radius * wander_radius) angle = std.math.atan2(-dx, dz);
+        walk.direction = .{ -@sin(angle), @cos(angle) };
+        walk.walk_ticks = between(random, 20, 60);
+        walk.walking = true;
+        walk.turn_from = .{ bot.yaw, bot.pitch };
+        walk.turn_to = .{ @floatCast(std.math.radiansToDegrees(angle)), @floatCast(within(random, -10, 10)) };
+        walk.turned = 0;
+    } else walk.walk_cooldown -= 1;
+    if (walk.jump_cooldown > 0) walk.jump_cooldown -= 1;
+}
+
+/// Turns the head along an S curve over 20 ticks, toward where it walks or, standing, somewhere
+/// at random every 40 to 100 ticks.
+fn turn(bot: *Bot) void {
+    const walk = &bot.walk;
+    const random = bot.random.random();
+    if (walk.turned >= 1) {
+        if (walk.turn_cooldown != 0) {
+            walk.turn_cooldown -= 1;
+        } else if (!walk.walking) {
+            walk.turn_from = .{ bot.yaw, bot.pitch };
+            walk.turn_to = .{ @floatCast(within(random, -180, 180)), @floatCast(within(random, -30, 30)) };
+            walk.turned = 0;
+            walk.turn_cooldown = between(random, 40, 100);
+        }
+        return;
+    }
+    walk.turned = @min(1, walk.turned + 0.05);
+    const t = 3 * walk.turned * walk.turned - 2 * walk.turned * walk.turned * walk.turned;
+    var yaw = @rem(walk.turn_to[0] - walk.turn_from[0], 360);
+    if (yaw > 180) yaw -= 360 else if (yaw < -180) yaw += 360;
+    bot.yaw = @rem(walk.turn_from[0] + yaw * t, 360);
+    bot.pitch = std.math.clamp(walk.turn_from[1] + (walk.turn_to[1] - walk.turn_from[1]) * t, -90, 90);
+}
+
+/// Gravity, friction and the ground, as BotMark has them, the ground the server's.
+fn physics(bot: *Bot) void {
+    const v = &bot.walk.velocity;
+    if (!bot.on_ground) {
+        v[1] = (v[1] - 0.08) * 0.98;
+    } else if (v[1] < 0) v[1] = 0;
+    const friction: f64 = if (bot.on_ground) 0.6 * 0.91 else 0.91;
+    v[0] *= friction;
+    v[2] *= friction;
+    if (@abs(v[0]) < 1e-4) v[0] = 0;
+    if (@abs(v[2]) < 1e-4) v[2] = 0;
+    if (@abs(v[1]) < 1e-4 and bot.on_ground) v[1] = 0;
+    var next: [3]f64 = .{ bot.position[0] + v[0], bot.position[1] + v[1], bot.position[2] + v[2] };
+    // What is higher than it can step onto stops it, as does ground it was not sent.
+    const ahead = groundUnder(bot, next);
+    bot.collided = ahead == null or ahead.? > bot.position[1] + step_height;
+    if (bot.collided) {
+        next[0] = bot.position[0];
+        next[2] = bot.position[2];
+        v[0] = 0;
+        v[2] = 0;
+    }
+    const ground = groundUnder(bot, next) orelse return;
+    if (next[1] <= ground) {
+        next[1] = ground;
+        v[1] = 0;
+        bot.on_ground = true;
+    } else bot.on_ground = false;
+    bot.position = next;
+}
+
+/// The height a player stands at over the columns its feet cover, or null where one was not sent.
+fn groundUnder(bot: *const Bot, at: [3]f64) ?f64 {
+    const ground = bot.ground orelse return null;
+    var highest = -std.math.inf(f64);
+    var x: i32 = @intFromFloat(@floor(at[0] - player_half_width));
+    while (x <= @as(i32, @intFromFloat(@floor(at[0] + player_half_width)))) : (x += 1) {
+        var z: i32 = @intFromFloat(@floor(at[2] - player_half_width));
+        while (z <= @as(i32, @intFromFloat(@floor(at[2] + player_half_width)))) : (z += 1)
+            highest = @max(highest, ground.at(x, z) orelse return null);
+    }
+    return highest;
+}
+
+/// Tells the server what changed since it last heard, or that the bot is still there once a
+/// second, as BotMark's bots do.
+fn sync(bot: *Bot) !void {
+    const walk = &bot.walk;
+    var moved = false;
+    for (bot.position, walk.sent_position) |now, sent| moved = moved or @abs(now - sent) > 1e-4;
+    const turned = @abs(bot.yaw - walk.sent_look[0]) > 0.01 or @abs(bot.pitch - walk.sent_look[1]) > 0.01;
+    const since = walk.since_sent;
+    walk.since_sent += 1;
+    if (moved) {
+        try bot.move(turned);
+        walk.since_sent = 0;
+    } else if (turned) {
+        try bot.face();
+        walk.since_sent = 0;
+    } else if (bot.on_ground != walk.sent_ground or since >= 20) {
+        try bot.stand();
+        walk.since_sent = 0;
+    }
+    walk.sent_position = bot.position;
+    walk.sent_look = .{ bot.yaw, bot.pitch };
+    walk.sent_ground = bot.on_ground;
 }
 
 /// The bot's own spot in `spread`: a sunflower layout, which keeps neighbours about the spacing

@@ -437,7 +437,7 @@ const Run = struct {
         var done = true;
         for (swarm.bots[self.move_from..swarm.admitted], self.moved) |*each, *moved| {
             if (moved.* or each.phase.load(.acquire) == .failed) continue;
-            if (each.counters.get(.spawned_ns) == 0) {
+            if (each.counters.get(.spawned_ns) == 0 or !scenario.readyToStart(swarm.config, each)) {
                 done = false;
                 continue;
             }

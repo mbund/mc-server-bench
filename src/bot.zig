@@ -121,6 +121,116 @@ test "a chunk set holds what was added and not what was removed" {
     }
 }
 
+/// The ground bots walk on in `wander`, one for the swarm, as every bot walks the same world: for
+/// each chunk any of them was sent, the height a player stands at on top of each column, from
+/// the heightmaps leading the chunk's packet. Servers send chunks before or after the spawn and
+/// the player's position, so the chunks are kept by where they are, whichever comes first. A
+/// chunk is added under a lock and never changes after, its key published once its heights
+/// are, so bots read without the lock.
+pub const Ground = struct {
+    /// More chunks than the views of bots around spawn hold together.
+    const capacity = 2048;
+    /// The bottom of the overworld, which every terrain is, that heights count up from.
+    const bottom = -64;
+    /// No chunk's key, as no chunk is that far out.
+    const empty = key(std.math.minInt(i32), std.math.minInt(i32));
+    keys: [capacity]std.atomic.Value(u64) = @splat(.init(empty)),
+    heights: [capacity][256]i16 = undefined,
+    count: usize = 0,
+    lock: std.atomic.Mutex = .unlocked,
+
+    fn key(x: i32, z: i32) u64 {
+        return @as(u64, @as(u32, @bitCast(x))) << 32 | @as(u32, @bitCast(z));
+    }
+
+    /// The chunk's slot, or the empty one it would take.
+    fn slot(self: *const Ground, value: u64) struct { usize, bool } {
+        var index: usize = @intCast(std.hash.int(value) & (capacity - 1));
+        while (true) : (index = (index + 1) & (capacity - 1)) {
+            const held = self.keys[index].load(.acquire);
+            if (held == value) return .{ index, true };
+            if (held == empty) return .{ index, false };
+        }
+    }
+
+    pub fn contains(self: *const Ground, chunk_x: i32, chunk_z: i32) bool {
+        return self.slot(key(chunk_x, chunk_z))[1];
+    }
+
+    /// The height a player stands at on the column, or null where no bot was sent its chunk.
+    pub fn at(self: *const Ground, x: i32, z: i32) ?f64 {
+        const index, const found = self.slot(key(x >> 4, z >> 4));
+        if (!found) return null;
+        return @floatFromInt(self.heights[index][@intCast((z & 15) * 16 + (x & 15))]);
+    }
+
+    /// Keeps the chunk's ground from its heightmaps, as a chunk packet has them after its
+    /// position, unless another bot did: the one of blocks that stop movement, or, for a server
+    /// leaving it out, the highest block of any kind. Each is a height for each column, z then
+    /// x, above the bottom of the world, packed into longs as many as fit whole.
+    pub fn read(self: *Ground, chunk_x: i32, chunk_z: i32, reader: *Reader) !void {
+        if (self.contains(chunk_x, chunk_z)) return;
+        var chosen: ?[]const u8 = null;
+        var chosen_kind: i32 = 0;
+        const count = try reader.varint();
+        for (0..@intCast(@max(0, count))) |_| {
+            const kind = try reader.varint();
+            const longs: usize = @intCast(@max(0, try reader.varint()));
+            const data = try reader.take(longs * 8);
+            // 4 is motion_blocking, 1 world_surface.
+            if (longs != 0 and (kind == 4 or (kind == 1 and chosen_kind != 4))) {
+                chosen = data;
+                chosen_kind = kind;
+            }
+        }
+        const data = chosen orelse return;
+        const longs = data.len / 8;
+        // Heights wider than 32 bits are no world.
+        if (longs > 128) return error.InvalidHeightmap;
+        const per_long = (256 + longs - 1) / longs;
+        const bits: u6 = @intCast(64 / per_long);
+        const mask = (@as(u64, 1) << bits) - 1;
+        var heights: [256]i16 = undefined;
+        for (&heights, 0..) |*height, column| {
+            const long = std.mem.readInt(u64, data[column / per_long * 8 ..][0..8], .big);
+            height.* = @intCast(bottom + @as(i32, @intCast(long >> @intCast(column % per_long * bits) & mask)));
+        }
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        const value = key(chunk_x, chunk_z);
+        const index, const found = self.slot(value);
+        // Full, which leaves a slot empty to end every search.
+        if (found or self.count + 1 == capacity) return;
+        self.heights[index] = heights;
+        self.keys[index].store(value, .release);
+        self.count += 1;
+    }
+};
+
+test "the ground reads a chunk's heightmap" {
+    // Heights of 9 bits, 7 to a long, the column's index as its height above the bottom.
+    var bytes: [3 + 37 * 8 + 3 + 8]u8 = undefined;
+    bytes[0] = 2;
+    // A world_surface heightmap of one long, which the motion_blocking one after replaces.
+    bytes[1] = 1;
+    bytes[2] = 1;
+    @memset(bytes[3..11], 0);
+    bytes[11] = 4;
+    bytes[12] = 37;
+    var longs: [37]u64 = @splat(0);
+    for (0..256) |column| longs[column / 7] |= @as(u64, column) << @intCast(column % 7 * 9);
+    for (longs, 0..) |long, index| std.mem.writeInt(u64, bytes[13 + index * 8 ..][0..8], long, .big);
+    const ground = try std.testing.allocator.create(Ground);
+    defer std.testing.allocator.destroy(ground);
+    ground.* = .{};
+    var reader: Reader = .{ .bytes = bytes[0 .. 13 + 37 * 8] };
+    try ground.read(-1, 0, &reader);
+    // Column 3,2 of chunk -1,0 is block -13,2.
+    try std.testing.expectEqual(@as(?f64, -64 + 2 * 16 + 3), ground.at(-13, 2));
+    try std.testing.expectEqual(@as(?f64, null), ground.at(20, 2));
+    try std.testing.expect(ground.contains(-1, 0));
+}
+
 /// Sugar cane's block in 26.2, for the warp scenario's check, set before the bots start.
 var cane_block: u16 = 0;
 
@@ -305,6 +415,11 @@ pub const Bot = struct {
     yaw: f32 = 0,
     pitch: f32 = 0,
     on_ground: bool = true,
+    /// Walked into something, which the movement it sends tells the server, as a client does.
+    collided: bool = false,
+    /// The ground the bot walks on, the swarm's, and how, in `wander`.
+    ground: ?*Ground = null,
+    walk: scenario.Walk = .{},
     /// Where the server first put the bot.
     origin: [3]f64 = @splat(0),
     /// The world's spawn, as the server announced it, which every bot shares, unlike where each
@@ -641,14 +756,18 @@ pub const Bot = struct {
         var body: []const u8 = head;
         var decoded = to - from;
         var peeked: [peek_maximum]u8 = undefined;
+        var start = from;
+        var inflated = false;
         if (self.compressed) {
             const length, const prefix = try readVarint(head);
             body = head[prefix..];
             decoded -= prefix;
+            start += prefix;
             if (length != 0) {
                 if (length < 0 or length > decoded_maximum) return error.InvalidPacket;
                 decoded = @intCast(length);
-                body = try self.peek(buffer, from + prefix, to, peeked[0..@min(peeked.len, decoded)]);
+                inflated = true;
+                body = try self.peek(buffer, start, to, peeked[0..@min(peeked.len, decoded)]);
             }
         }
         var reader: Reader = .{ .bytes = body };
@@ -657,9 +776,30 @@ pub const Bot = struct {
             self.decryptTo(buffer, to);
             return self.whole(worker, buffer[from..to]);
         }
+        // A chunk near spawn in `wander` is read on through its heightmaps, which bots walk on.
+        var longer: [ground_peek]u8 = undefined;
+        if (id == Protocol.play.toClient.packetId(.map_chunk) and self.walksOn(reader)) {
+            body = if (inflated) try self.peek(buffer, start, to, longer[0..@min(longer.len, decoded)]) else plain: {
+                const end = @min(to, start + ground_peek);
+                self.decryptTo(buffer, end);
+                break :plain buffer[start..end];
+            };
+            reader = .{ .bytes = body };
+            _ = try reader.varint();
+        }
         self.skipTo(buffer, to);
         self.account(id, to - from, decoded);
         try self.playPacket(worker, id, &reader, to - from);
+    }
+
+    /// Whether the bot reads the ground of the chunk whose packet the reader is at, which no bot
+    /// read before.
+    fn walksOn(self: *const Bot, reader: Reader) bool {
+        const ground = self.ground orelse return false;
+        var at = reader;
+        const x = at.int(i32) catch return false;
+        const z = at.int(i32) catch return false;
+        return !ground.contains(x, z);
     }
 
     /// The first `output.len` bytes the compressed packet at `buffer[from..to]` decodes to,
@@ -850,6 +990,10 @@ pub const Bot = struct {
             if (at.len >= 8) {
                 self.loaded.insert(std.mem.readInt(i32, at[0..4], .big), std.mem.readInt(i32, at[4..8], .big));
                 if (self.view_pending) self.checkView();
+                if (self.ground) |ground| {
+                    var heightmaps: Reader = .{ .bytes = at[8..] };
+                    try ground.read(std.mem.readInt(i32, at[0..4], .big), std.mem.readInt(i32, at[4..8], .big), &heightmaps);
+                }
             }
             self.counters.add(.chunks, 1);
             self.counters.add(.chunk_bytes, frame_bytes);
@@ -1019,7 +1163,55 @@ pub const Bot = struct {
             packet.int(u32, @bitCast(self.yaw));
             packet.int(u32, @bitCast(self.pitch));
         }
-        packet.int(u8, @intFromBool(self.on_ground));
+        packet.int(u8, self.flags());
+        try self.queue(packet.bytes());
+    }
+
+    /// Whether the bot is on the ground and walked into something, as its movement says.
+    fn flags(self: *const Bot) u8 {
+        return @as(u8, @intFromBool(self.on_ground)) | @as(u8, @intFromBool(self.collided)) << 1;
+    }
+
+    /// Tells the server where the bot looks, having not moved.
+    pub fn face(self: *Bot) !void {
+        var buffer: [16]u8 = undefined;
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.look));
+        packet.int(u32, @bitCast(self.yaw));
+        packet.int(u32, @bitCast(self.pitch));
+        packet.int(u8, self.flags());
+        try self.queue(packet.bytes());
+    }
+
+    /// Tells the server only whether the bot is on the ground, having neither moved nor turned.
+    pub fn stand(self: *Bot) !void {
+        var buffer: [8]u8 = undefined;
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.flying));
+        packet.int(u8, self.flags());
+        try self.queue(packet.bytes());
+    }
+
+    /// Swings the main hand at nothing.
+    pub fn swing(self: *Bot) !void {
+        var buffer: [8]u8 = undefined;
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.arm_animation));
+        packet.varint(0);
+        try self.queue(packet.bytes());
+    }
+
+    /// Says a message in chat unsigned, as a client with no profile key does, acknowledging no
+    /// message before it.
+    pub fn chat(self: *Bot, message: []const u8) !void {
+        var buffer: [128]u8 = undefined;
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.chat_message));
+        packet.string(message);
+        var time: linux.timespec = undefined;
+        _ = linux.clock_gettime(.REALTIME, &time);
+        packet.int(i64, @as(i64, time.sec) * std.time.ms_per_s + @divTrunc(@as(i64, time.nsec), std.time.ns_per_ms));
+        packet.int(u64, self.random.random().int(u64));
+        packet.boolean(false);
+        packet.varint(0);
+        packet.raw(&.{ 0, 0, 0 });
+        packet.int(u8, 0);
         try self.queue(packet.bytes());
     }
 
@@ -1328,6 +1520,8 @@ pub const Swarm = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     /// Bots allowed to join, the first ones by index.
     admitted: usize = 0,
+    /// The ground wandering bots walk on, which they share.
+    ground: ?*Ground = null,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, bots: usize, threads: usize) !*Swarm {
         assert(bots > 0 and threads > 0);
@@ -1341,6 +1535,11 @@ pub const Swarm = struct {
             .address = .{ .port = std.mem.nativeToBig(u16, config.port), .addr = std.mem.nativeToBig(u32, 0x7f000001) },
             .bots = try allocator.alloc(Bot, bots),
             .workers = try allocator.alloc(Worker, workers),
+            .ground = if (config.kind == .wander) ground: {
+                const ground = try allocator.create(Ground);
+                ground.* = .{};
+                break :ground ground;
+            } else null,
         };
         for (self.bots, 0..) |*bot, index| {
             bot.* = .{
@@ -1348,6 +1547,7 @@ pub const Swarm = struct {
                 .input = try allocator.alloc(u8, input_capacity),
                 .output = try allocator.alloc(u8, output_capacity),
                 .random = .init(0x5eed_0000 + index),
+                .ground = self.ground,
             };
             bot.name_len = @intCast((try std.fmt.bufPrint(&bot.name, "bot_{d}", .{index})).len);
         }
@@ -1615,8 +1815,8 @@ fn inflatePrefix(compressed: []const u8, output: []u8) !void {
     // early refers further back than the output holds.
     var decompress: std.compress.flate.Decompress = .init(&input, .zlib, &.{});
     // Room for a whole match past the bytes wanted, which a match may write in one piece.
-    var room: [peek_maximum + 258]u8 = undefined;
-    assert(output.len <= peek_maximum);
+    var room: [ground_peek + 258]u8 = undefined;
+    assert(output.len <= ground_peek);
     var writer: std.Io.Writer = .fixed(&room);
     decompress.reader.streamExact(&writer, output.len) catch |err| return decompress.err orelse err;
     @memcpy(output, room[0..output.len]);
@@ -1625,6 +1825,10 @@ fn inflatePrefix(compressed: []const u8, output: []u8) !void {
 /// The most of a packet the bots decode when they read only its start: its id and, for a chunk,
 /// the position after it.
 const peek_maximum = 16;
+
+/// The most of a chunk the bots decode in `wander` to read its heightmaps, after its position:
+/// vanilla's three take about 900 bytes, and every kind there is 1,800.
+const ground_peek = 2048;
 
 /// How far every frame is decrypted before it is read: its length, the compressed length of its
 /// packet, and the start of the packet, as far as `peek_maximum` takes. A frame no longer is read
