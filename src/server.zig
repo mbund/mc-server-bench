@@ -7,6 +7,7 @@ const scenario = @import("scenario.zig");
 const config = @import("config.zig");
 const process = @import("process.zig");
 const farm = @import("farm.zig");
+const items = @import("items.zig");
 const session = @import("session_server.zig");
 
 pub const Kind = enum {
@@ -408,6 +409,38 @@ pub const Server = struct {
         }
     }
 
+    /// Builds the item-loop scenario's loop beside the player standing at `centre`, returning once
+    /// the server confirmed every fill. Lightning Rod's plugin builds the same loop as it summons
+    /// the loop's first items.
+    pub fn buildLoop(self: *Server, centre: [3]f64) !void {
+        if (self.options.kind == .@"lightning-rod") return;
+        const base = items.loopBase(centre);
+        var buffer: [192]u8 = undefined;
+        const before = self.fills.load(.acquire);
+        for (items.loop_fills) |fill| try self.console(try std.fmt.bufPrint(&buffer, "fill {d} {d} {d} {d} {d} {d} {s}", .{
+            base[0] + fill.from[0], base[1] + fill.from[1], base[2] + fill.from[2],
+            base[0] + fill.to[0],   base[1] + fill.to[1],   base[2] + fill.to[2],
+            fill.block,
+        }));
+        if (!try self.waitUntil(&self.fills, before + @as(u32, items.loop_fills.len), 60)) return error.LoopNotBuilt;
+    }
+
+    /// Summons items `from` up to `to` of an item scenario: lying on the ground around the player
+    /// standing at `centre`, or in the loop beside them. Lightning Rod's plugin summons the same
+    /// items from the request file, which says how many there are.
+    pub fn summonItems(self: *Server, allocator: std.mem.Allocator, loop: bool, from: usize, to: usize, centre: [3]f64) !void {
+        if (self.options.kind == .@"lightning-rod") {
+            return self.request(allocator, config.items_file, try std.fmt.allocPrint(allocator, "{s} {d}\n", .{ if (loop) "loop" else "ground", to }));
+        }
+        const syntax: items.Syntax = if (self.options.kind == .steel) .steel else .nbt;
+        const base = items.loopBase(centre);
+        var buffer: [256]u8 = undefined;
+        for (from..to) |index| try self.console(try if (loop)
+            items.summon(&buffer, syntax, items.loopPosition(index, base), items.loop_kind, items.loop_age, items.loop_pickup_delay)
+        else
+            items.summon(&buffer, syntax, items.groundPosition(index, centre), items.groundKind(index), items.ground_age, 0));
+    }
+
     /// Asks for a tick report, which arrives in the log a moment later.
     pub fn queryTicks(self: *Server) !void {
         if (self.options.kind.queriesTicks()) try self.console("tick query");
@@ -476,7 +509,8 @@ pub const Server = struct {
     /// Reads vanilla's tick query lines: "Average time per tick: 0.2ms" and then
     /// "Percentiles: P50: 0.2ms P95: 0.2ms P99: 2.1ms".
     fn parse(self: *Server, line: []const u8) void {
-        if (std.mem.indexOf(u8, line, "Successfully filled") != null) _ = self.fills.fetchAdd(1, .release);
+        // Vanilla answers a fill "Successfully filled 30 block(s)", Pumpkin "30 blocks filled".
+        if (std.mem.indexOf(u8, line, "Successfully filled") != null or std.mem.indexOf(u8, line, " blocks filled") != null) _ = self.fills.fetchAdd(1, .release);
         if (std.mem.indexOf(u8, line, "Summoned new") != null) _ = self.summons.fetchAdd(1, .release);
         // 26.2 answers "The game time is 1185 tick(s)", older releases "The time is 1185".
         if (number(line, "The game time is ") orelse number(line, "The time is ")) |time| {

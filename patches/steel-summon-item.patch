@@ -1,0 +1,96 @@
+diff --git a/steel-core/src/command/builtins/summon.rs b/steel-core/src/command/builtins/summon.rs
+index f9a46eeb1..631c02a7a 100644
+--- a/steel-core/src/command/builtins/summon.rs
++++ b/steel-core/src/command/builtins/summon.rs
+@@ -3,12 +3,12 @@
+ use std::sync::Arc;
+ 
+ use glam::DVec3;
+-use steel_registry::entity_type::EntityTypeRef;
++use steel_registry::{entity_type::EntityTypeRef, vanilla_entities};
+ use steel_utils::{BlockPos, Identifier, translations, types::Difficulty};
+ use text_components::{TextComponent, translation::Translation};
+ 
+ use super::super::{
+-    brigadier::{CommandNodeBuilder, CommandSyntaxError},
++    brigadier::{ArgumentType, CommandNodeBuilder, CommandSyntaxError},
+     execution::{
+         CommandSource, SteelArgumentType, SteelCommandContext, SteelCommandRuntime, argument,
+         literal,
+@@ -16,7 +16,10 @@ use super::super::{
+     registration::CommandRegistration,
+ };
+ use crate::{
+-    entity::{AddEntityError, ENTITIES, EntitySpawnReason, SharedEntity, next_entity_id},
++    entity::{
++        AddEntityError, ENTITIES, EntitySpawnReason, SharedEntity, entities::ItemEntity,
++        next_entity_id,
++    },
+     world::World,
+ };
+ 
+@@ -29,10 +32,21 @@ fn command() -> CommandNodeBuilder<CommandSource, SteelCommandRuntime> {
+         argument("entity", SteelArgumentType::summonable_entity())
+             .executes(|context| summon_entity(context, context.source().position()))
+             .then(
+-                argument("pos", SteelArgumentType::vec3(true)).executes(|context| {
+-                    let position = context.coordinates("pos")?;
+-                    summon_entity(context, position.position(context.source()))
+-                }),
++                argument("pos", SteelArgumentType::vec3(true))
++                    .executes(|context| {
++                        let position = context.coordinates("pos")?;
++                        summon_entity(context, position.position(context.source()))
++                    })
++                    // An item's stack, age and pickup delay, which vanilla takes as the Item, Age
++                    // and PickupDelay of the compound-NBT branch below.
++                    .then(
++                        argument("item", SteelArgumentType::item_stack()).then(
++                            argument("age", ArgumentType::integer(-32768, 32767)).then(
++                                argument("pickup_delay", ArgumentType::integer(-32768, 32767))
++                                    .executes(summon_item),
++                            ),
++                        ),
++                    ),
+             ),
+     )
+     // TODO: Add the vanilla compound-NBT branch once Steel has an SNBT compound
+@@ -52,6 +66,38 @@ fn summon_entity(
+     Ok(1)
+ }
+ 
++fn summon_item(context: &SteelCommandContext<CommandSource>) -> Result<i32, CommandSyntaxError> {
++    if context.entity_type("entity")? != &vanilla_entities::ITEM {
++        return Err(command_failed(&translations::COMMANDS_SUMMON_FAILED));
++    }
++    let position = context.coordinates("pos")?.position(context.source());
++    if !World::is_in_spawnable_bounds(BlockPos::from(position)) {
++        return Err(command_failed(
++            &translations::COMMANDS_SUMMON_INVALID_POSITION,
++        ));
++    }
++    let world = context.source().world();
++    let item = ItemEntity::with_item_and_velocity(
++        &vanilla_entities::ITEM,
++        next_entity_id(),
++        position,
++        context.item_stack("item")?.clone(),
++        DVec3::ZERO,
++        Arc::downgrade(world),
++    );
++    item.set_age(context.integer("age")?);
++    item.set_pickup_delay(context.integer("pickup_delay")?);
++    let entity: SharedEntity = Arc::new(item);
++    if world.try_add_entity(Arc::clone(&entity)).is_err() {
++        return Err(command_failed(&translations::COMMANDS_SUMMON_FAILED));
++    }
++    let message = translations::COMMANDS_SUMMON_SUCCESS
++        .message([entity.display_name()])
++        .component();
++    context.source().send_success(&message, true);
++    Ok(1)
++}
++
+ pub(super) fn create_entity(
+     context: &SteelCommandContext<CommandSource>,
+     entity_type: EntityTypeRef,

@@ -1,0 +1,184 @@
+//! The item scenarios' layouts, the same on every server: items lying on the ground around a
+//! player, and a loop of water over ice that carries items round and round beside one.
+
+const std = @import("std");
+const config = @import("config.zig");
+
+/// What lies on the ground, in a pattern of three by three, so no item is within a block of
+/// another of its kind: vanilla merges a lying item into one of its kind within half a block of
+/// its own reach, and checks every item for one to merge into all the same.
+pub const ground_kinds = [9][]const u8{
+    "minecraft:cobblestone", "minecraft:dirt",        "minecraft:oak_log",
+    "minecraft:sand",        "minecraft:gravel",      "minecraft:stone",
+    "minecraft:oak_planks",  "minecraft:wheat_seeds", "minecraft:bone",
+};
+
+/// Blocks between neighbouring items on the ground, three to a block each way.
+const ground_spacing = 1.0 / 3.0;
+
+/// The places of the spiral left free around the player: five rings, further than the block
+/// a player reaches past itself to pick up an item.
+const ground_first = 82;
+
+/// The most items the ground holds: every one within 31 blocks of the player each way, inside the
+/// 32 blocks Paper and Folia send items out to, short of vanilla's 96.
+pub const ground_maximum = 187 * 187 - (ground_first - 1);
+
+/// Lying items live 32 minutes, longer than any run, rather than vanilla's 5: an age of -32768
+/// would never despawn, but vanilla merges only items that would.
+pub const ground_age = -32767;
+
+/// Where item `index` on the ground lies: on a square spiral out from the player, a third of a
+/// block apart, so every step of a ramp adds the next ones around the last.
+pub fn groundPosition(index: usize, centre: [3]f64) [3]f64 {
+    const cell = config.spiral(@as(i64, @intCast(index)) + ground_first);
+    return .{
+        @floor(centre[0]) + 0.5 + @as(f64, @floatFromInt(cell[0])) * ground_spacing,
+        centre[1],
+        @floor(centre[2]) + 0.5 + @as(f64, @floatFromInt(cell[1])) * ground_spacing,
+    };
+}
+
+pub fn groundKind(index: usize) []const u8 {
+    const cell = config.spiral(@as(i64, @intCast(index)) + ground_first);
+    return ground_kinds[@intCast(@mod(cell[0], 3) * 3 + @mod(cell[1], 3))];
+}
+
+/// What flows round the loop. None is ever picked up, which also keeps the items apart however
+/// close they crowd: vanilla merges no item that cannot be picked up.
+pub const loop_kind = "minecraft:cobblestone";
+pub const loop_age = -32767;
+pub const loop_pickup_delay = 32767;
+
+/// A box of blocks, from one corner to the other, relative to the loop's base.
+pub const Fill = struct {
+    from: [3]i32,
+    to: [3]i32,
+    /// The block as a fill names it, with its default state: Pumpkin's fill takes no state.
+    block: []const u8,
+    /// The block's full state, where its default leaves a state out, for Lightning Rod's plugin.
+    state: ?[]const u8 = null,
+};
+
+/// The places of the loop's channel, a block wide round a square of 10 by 10, clockwise from
+/// above: east along its north side, south, west and north again.
+pub const loop_length = 36;
+
+pub fn loopCell(index: usize) [2]i32 {
+    const i: i32 = @intCast(index % loop_length);
+    if (i < 10) return .{ i, 0 };
+    if (i < 19) return .{ 9, i - 9 };
+    if (i < 28) return .{ 27 - i, 9 };
+    return .{ 0, 36 - i };
+}
+
+/// The loop: a channel all at one height over blue ice, in glass, in four stretches of water,
+/// each a sign, then a source and the seven blocks it flows along, as far as water flows. The
+/// sign, which items pass and water does not, keeps each source from flowing back, so all the
+/// water flows one way round. Items the end of one stretch leaves slide over the ice through the
+/// next sign into its source, which carries them on. The signs are halfway along the sides, so
+/// the items turn every corner in the water.
+pub const loop_fills = [_]Fill{
+    .{ .from = .{ -1, -1, -1 }, .to = .{ 10, -1, 10 }, .block = "minecraft:glass" },
+    .{ .from = .{ 0, -1, 0 }, .to = .{ 9, -1, 9 }, .block = "minecraft:blue_ice" },
+    .{ .from = .{ -1, 0, -1 }, .to = .{ 10, 0, -1 }, .block = "minecraft:glass" },
+    .{ .from = .{ -1, 0, 10 }, .to = .{ 10, 0, 10 }, .block = "minecraft:glass" },
+    .{ .from = .{ -1, 0, 0 }, .to = .{ -1, 0, 9 }, .block = "minecraft:glass" },
+    .{ .from = .{ 10, 0, 0 }, .to = .{ 10, 0, 9 }, .block = "minecraft:glass" },
+    .{ .from = .{ 1, 0, 1 }, .to = .{ 8, 0, 8 }, .block = "minecraft:glass" },
+    .{ .from = .{ -1, 1, -1 }, .to = .{ 10, 1, 10 }, .block = "minecraft:glass" },
+} ++ stretch(4) ++ stretch(13) ++ stretch(22) ++ stretch(31);
+
+/// A stretch's sign at `index` along the loop, then its source.
+fn stretch(index: usize) [2]Fill {
+    const sign = loopCell(index);
+    const source = loopCell(index + 1);
+    return .{
+        .{ .from = .{ sign[0], 0, sign[1] }, .to = .{ sign[0], 0, sign[1] }, .block = "minecraft:oak_sign", .state = "minecraft:oak_sign[rotation=0,waterlogged=false]" },
+        .{ .from = .{ source[0], 0, source[1] }, .to = .{ source[0], 0, source[1] }, .block = "minecraft:water", .state = "minecraft:water[level=0]" },
+    };
+}
+
+/// The loop's base, the north-west corner of its channel: a few blocks off the player, in the air,
+/// so it stands the same on any ground.
+pub fn loopBase(centre: [3]f64) [3]i32 {
+    return .{ @as(i32, @intFromFloat(@floor(centre[0]))) + 4, @as(i32, @intFromFloat(@floor(centre[1]))) + 3, @as(i32, @intFromFloat(@floor(centre[2]))) + 4 };
+}
+
+/// Where item `index` of the loop starts: spread round its channel, which carries them on.
+pub fn loopPosition(index: usize, base: [3]i32) [3]f64 {
+    const cell = loopCell(index);
+    // Places a quarter of a block apart along a side, so items in one place start together.
+    const offset = @as(f64, @floatFromInt(index / loop_length % 4)) * 0.25 - 0.375;
+    return .{
+        @as(f64, @floatFromInt(base[0] + cell[0])) + 0.5 + offset,
+        @as(f64, @floatFromInt(base[1])) + 0.1,
+        @as(f64, @floatFromInt(base[2] + cell[1])) + 0.5 + offset,
+    };
+}
+
+test "the loop is a closed channel round its square, each step to a neighbour" {
+    for (0..loop_length) |index| {
+        const here = loopCell(index);
+        const next = loopCell(index + 1);
+        try std.testing.expectEqual(@as(u32, 1), @abs(here[0] - next[0]) + @abs(here[1] - next[1]));
+        try std.testing.expect(here[0] == 0 or here[0] == 9 or here[1] == 0 or here[1] == 9);
+    }
+    // Every stretch is a sign, a source and seven blocks of flow, up to the next sign.
+    try std.testing.expectEqual(@as(usize, loop_length), 4 * 9);
+}
+
+/// How a server's console summons an item: with vanilla's NBT, or SteelMC's, whose summon takes
+/// the stack, age and pickup delay as arguments instead.
+pub const Syntax = enum { nbt, steel };
+
+/// The command that summons an item, whose NBT types every server reads, Pumpkin's strictly:
+/// the count an int, the age and pickup delay shorts.
+pub fn summon(buffer: []u8, syntax: Syntax, at: [3]f64, kind: []const u8, age: i32, pickup_delay: i32) ![]const u8 {
+    return switch (syntax) {
+        .nbt => std.fmt.bufPrint(buffer, "summon minecraft:item {d:.4} {d:.4} {d:.4} {{Item:{{id:\"{s}\",count:1}},Age:{d}s,PickupDelay:{d}s}}", .{ at[0], at[1], at[2], kind, age, pickup_delay }),
+        .steel => std.fmt.bufPrint(buffer, "summon minecraft:item {d:.4} {d:.4} {d:.4} {s} {d} {d}", .{ at[0], at[1], at[2], kind, age, pickup_delay }),
+    };
+}
+
+test "items on the ground keep apart from their kind and within Paper's reach" {
+    const centre: [3]f64 = .{ 8.3, 65, -3.7 };
+    var seen: std.AutoHashMapUnmanaged([2]i64, []const u8) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    for (0..ground_maximum) |index| {
+        const at = groundPosition(index, centre);
+        const dx = at[0] - (@floor(centre[0]) + 0.5);
+        const dz = at[2] - (@floor(centre[2]) + 0.5);
+        try std.testing.expect(@abs(dx) <= 31.01 and @abs(dz) <= 31.01);
+        // Out of reach of the player's pickup.
+        try std.testing.expect(@max(@abs(dx), @abs(dz)) > 1.6);
+        const cell: [2]i64 = .{ @intFromFloat(@round(dx * 3)), @intFromFloat(@round(dz * 3)) };
+        try std.testing.expect(!seen.contains(cell));
+        try seen.put(std.testing.allocator, cell, groundKind(index));
+    }
+    // Every neighbour within a block of an item is of another kind.
+    var iterator = seen.iterator();
+    while (iterator.next()) |entry| {
+        var x: i64 = -2;
+        while (x <= 2) : (x += 1) {
+            var z: i64 = -2;
+            while (z <= 2) : (z += 1) {
+                if (x == 0 and z == 0) continue;
+                const other = seen.get(.{ entry.key_ptr[0] + x, entry.key_ptr[1] + z }) orelse continue;
+                try std.testing.expect(!std.mem.eql(u8, other, entry.value_ptr.*));
+            }
+        }
+    }
+}
+
+test "summon commands carry the item's NBT as every server reads it" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "summon minecraft:item 1.2500 66.1000 4.5000 {Item:{id:\"minecraft:cobblestone\",count:1},Age:-32767s,PickupDelay:32767s}",
+        try summon(&buffer, .nbt, .{ 1.25, 66.1, 4.5 }, loop_kind, loop_age, loop_pickup_delay),
+    );
+    try std.testing.expectEqualStrings(
+        "summon minecraft:item 1.2500 66.1000 4.5000 minecraft:cobblestone -32767 0",
+        try summon(&buffer, .steel, .{ 1.25, 66.1, 4.5 }, loop_kind, ground_age, 0),
+    );
+}

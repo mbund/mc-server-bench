@@ -26,6 +26,9 @@ pub const metrics = "metrics";
 /// The file in Lightning Rod's directory that holds how many cows the cows scenario wants, as
 /// it has no console to summon them through. Its plugin reads it once a second.
 pub const cows_file = "cows";
+/// The file in Lightning Rod's directory that says which items an item scenario wants, on the
+/// ground or in the loop, and how many in all.
+pub const items_file = "items";
 /// The file in Lightning Rod's directory the bench appends a line to for each player to move, a
 /// name and where, as it has no console for /tp. Its plugin reads it a few times a second.
 pub const teleports_file = "teleports";
@@ -52,6 +55,10 @@ pub const limits = struct {
     /// break the other limits themselves. A step that reaches it measured the bots rather than the
     /// server, so it ends the run as inconclusive rather than as the server's limit.
     pub const bot_cpu = 0.70;
+    /// Items in the loop moving this slowly, in blocks a second each from the positions the
+    /// player gets: items the water no longer carries, which the scenario would no longer measure.
+    /// Items flowing round go several blocks a second, items at rest none.
+    pub const item_blocks_per_s = 0.5;
 };
 
 /// The share of the machine's memory a Java server's heap may grow to.
@@ -90,7 +97,7 @@ pub fn spotPosition(index: usize, centre: [3]f64, spacing: f64) [3]f64 {
 }
 
 /// The cell of the `n`th place on a square spiral counted from 1 at the middle, ring by ring.
-fn spiral(n: i64) [2]i64 {
+pub fn spiral(n: i64) [2]i64 {
     if (n == 1) return .{ 0, 0 };
     const k: i64 = @intFromFloat(@ceil((@sqrt(@as(f64, @floatFromInt(n))) - 1) / 2));
     var side = 2 * k + 1;

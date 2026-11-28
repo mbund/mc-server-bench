@@ -25,6 +25,8 @@ pub const Settings = struct {
     /// Cows the cows scenario summons around its player.
     /// The cows of each step of a cows run, around its one player.
     cows: []const usize = &.{},
+    /// The items of each step of an item run, around or beside its one player.
+    items: []const usize = &.{},
     warmup_s: u64 = 20,
     measure_s: u64 = 60,
     /// Half the machine's CPUs each when not given.
@@ -92,11 +94,13 @@ pub fn main(init: std.process.Init) !void {
     if (!std.mem.eql(u8, verb, "run")) return usage();
     const server = settings.server orelse return usage();
     const kind = settings.scenario orelse return usage();
-    // A cows run steps through cows around one player, a warp has no steps, and every other run
-    // steps through players. Cows come only with the cows scenario, which always has some, and
-    // steps grow.
+    // A cows run steps through cows around one player, an item run through items around or beside
+    // one, a warp has no steps, and every other run steps through players. Cows come only with the
+    // cows scenario and items only with the item scenarios, which always have some, and steps grow.
+    const counts_items = kind == .items or kind == .@"item-loop";
     if ((kind == .cows) != (settings.cows.len != 0)) return usage();
-    const steps = if (kind == .cows) settings.cows else settings.players;
+    if (counts_items != (settings.items.len != 0)) return usage();
+    const steps = if (kind == .cows) settings.cows else if (counts_items) settings.items else settings.players;
     if (kind != .warp) {
         if (steps.len == 0 or steps[0] == 0) return usage();
         for (steps[1..], steps[0 .. steps.len - 1]) |after, before| if (after <= before) return usage();
@@ -121,8 +125,8 @@ pub fn main(init: std.process.Init) !void {
 fn usage() error{InvalidArguments} {
     std.log.err(
         \\usage:
-        \\  bench run --server=<name> --scenario=<name> [--terrain=flat|real|wide] [--players=<count>,...] [--cows=<count>,...] [options]
-        \\                                    measure one server in one scenario, a step for each count of players, or of cows
+        \\  bench run --server=<name> --scenario=<name> [--terrain=flat|real|wide] [--players=<count>,...] [--cows=<count>,...] [--items=<count>,...] [options]
+        \\                                    measure one server in one scenario, a step for each count of players, or of cows or items
         \\                                    around one player, while it keeps up, adding a result for each to <out>/results.jsonl
         \\  bench bots --scenario=<name> --players=<count> [--port=<port>]
         \\                                    join bots to a server already running on this machine and keep them
@@ -135,7 +139,7 @@ fn usage() error{InvalidArguments} {
         \\  bench tile [--server=vanilla|steel]
         \\                                    copy the tile of a pregenerated tiled world out into its grid, unless it is already
         \\servers: vanilla lightning-rod pumpkin steel paper folia fabric-optimized
-        \\scenarios: idle wander spread explore build cows warp
+        \\scenarios: idle wander spread explore build cows warp items item-loop
         \\options: --warmup=<s> --seconds=<s> --server-cpus=<list> --bot-cpus=<list>
         \\         --bot-threads=<n> --join-interval=<ms> --read-interval=<us> --out=<directory> --keep-worlds
         \\         --dump-frames=<path prefix> --encryption=on|off --warp-limit=<s> --repeat=<n>
@@ -161,6 +165,11 @@ fn parseOption(settings: *Settings, argument: []const u8) !void {
         var items = std.mem.tokenizeScalar(u8, value, ',');
         while (items.next()) |item| try list.append(std.heap.page_allocator, try std.fmt.parseInt(usize, item, 10));
         settings.cows = list.items;
+    } else if (std.mem.eql(u8, name, "--items")) {
+        var list: std.ArrayList(usize) = .empty;
+        var items = std.mem.tokenizeScalar(u8, value, ',');
+        while (items.next()) |item| try list.append(std.heap.page_allocator, try std.fmt.parseInt(usize, item, 10));
+        settings.items = list.items;
     } else if (std.mem.eql(u8, name, "--warmup")) {
         settings.warmup_s = try std.fmt.parseInt(u64, value, 10);
     } else if (std.mem.eql(u8, name, "--seconds")) {
@@ -255,6 +264,9 @@ pub const Window = struct {
     received_kb_per_s_per_player: f64 = 0,
     sent_kb_per_s: f64 = 0,
     chunks_per_s: f64 = 0,
+    /// How far the items of the loop moved, in blocks a second each, from the positions the
+    /// server sent of them.
+    item_blocks_per_s: f64 = 0,
     disk_read_mb: f64 = 0,
     disk_write_mb: f64 = 0,
     /// Round trips of the pings players sent in the window, and how many came back. Each server
@@ -321,6 +333,8 @@ pub const Result = struct {
     players: usize,
     /// Cows summoned around the players, in the cows scenario.
     cows: usize = 0,
+    /// Items summoned around or beside the player, in the item scenarios.
+    items: usize = 0,
     started_unix_s: i64,
     /// Which repetition of its scenario the run was.
     repeat: u32 = 1,
@@ -422,6 +436,7 @@ const Run = struct {
     last_sample_ns: u64 = 0,
     last_query_ns: u64 = 0,
     cows: usize = 0,
+    items: usize = 0,
     /// The step's new players, from `move_from`, and which the server was asked to move.
     moved: []bool = &.{},
     move_from: usize = 0,
@@ -520,6 +535,10 @@ const Run = struct {
         return self.swarm.total(.cows_seen) >= self.cows;
     }
 
+    fn sawItems(self: *Run) bool {
+        return self.swarm.total(.items_seen) >= self.items;
+    }
+
     fn arrived(self: *Run) bool {
         return self.swarm.reached(.arrived_ns) + self.swarm.count(.failed) == self.swarm.admitted;
     }
@@ -532,7 +551,7 @@ const limits = config.limits;
 /// measured, adding a result for each to `results_path`, until a step breaks a limit. One step is
 /// a plain run.
 fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: Settings, kind: server_module.Kind, scenario_kind: scenario.Kind, steps: []const usize, results_path: []const u8, host: Host) !void {
-    const counting_cows = scenario_kind == .cows;
+    const summoning = scenario_kind.summons();
     const most = std.mem.max(usize, steps);
     const label = if (steps.len == 1) try std.fmt.allocPrint(allocator, "{d}", .{steps[0]}) else "ramp";
     const directory = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}", .{ settings.out, @tagName(settings.terrain), @tagName(scenario_kind), @tagName(kind), label });
@@ -559,8 +578,9 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
         .kind = kind,
         .root = root,
         .directory = directory,
-        .players = if (counting_cows) 1 else most,
-        .cows = if (counting_cows) most else 0,
+        .players = if (summoning) 1 else most,
+        // Room for the most cows or items, which Lightning Rod sizes its entities for.
+        .cows = if (summoning) most else 0,
         .cpus = settings.server_cpus.?,
         .metrics = metrics,
         .terrain = settings.terrain,
@@ -590,7 +610,7 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
     defer if (failed_frames) |fd| {
         _ = linux.close(fd);
     };
-    const swarm = try bot.Swarm.init(allocator, .{ .port = config.port, .kind = scenario_kind, .terrain = settings.terrain, .join_interval_ns = settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .dump = dump, .failed_frames = failed_frames }, if (counting_cows) 1 else most, settings.bot_threads.?);
+    const swarm = try bot.Swarm.init(allocator, .{ .port = config.port, .kind = scenario_kind, .terrain = settings.terrain, .join_interval_ns = settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .dump = dump, .failed_frames = failed_frames }, if (summoning) 1 else most, settings.bot_threads.?);
     var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched };
     try swarm.start();
     var swarm_stopped = false;
@@ -598,13 +618,15 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
 
     var last: Result = base;
     for (steps, 0..) |count, index| {
-        const players = if (counting_cows) 1 else count;
-        const cows = if (counting_cows) count else 0;
-        std.log.info("{s} {s} on {s} terrain with {d} players{s}", .{ @tagName(kind), @tagName(scenario_kind), @tagName(settings.terrain), players, if (cows > 0) try std.fmt.allocPrint(allocator, " among {d} cows", .{cows}) else "" });
-        const result = step(allocator, io, settings, &run, kind, scenario_kind, players, cows, launched, metrics, base) catch |err| failed: {
+        const players = if (summoning) 1 else count;
+        const cows = if (scenario_kind == .cows) count else 0;
+        const item_count = if (summoning and scenario_kind != .cows) count else 0;
+        std.log.info("{s} {s} on {s} terrain with {d} players{s}", .{ @tagName(kind), @tagName(scenario_kind), @tagName(settings.terrain), players, if (cows > 0) try std.fmt.allocPrint(allocator, " among {d} cows", .{cows}) else if (item_count > 0) try std.fmt.allocPrint(allocator, " and {d} items", .{item_count}) else "" });
+        const result = step(allocator, io, settings, &run, kind, scenario_kind, players, cows, item_count, launched, metrics, base) catch |err| failed: {
             var broken = base;
             broken.players = players;
             broken.cows = cows;
+            broken.items = item_count;
             broken.limit = if (err == error.ServerExited) "the server exited" else @errorName(err);
             broken.problems = try allocator.dupe([]const u8, &.{broken.limit});
             break :failed broken;
@@ -807,12 +829,13 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
 
 /// One step of a run: the players up to `players` join, settle and are measured, and the step
 /// is checked against the limits.
-fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run, kind: server_module.Kind, scenario_kind: scenario.Kind, players: usize, cows: usize, launched: u64, metrics: []const u8, base: Result) !Result {
+fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run, kind: server_module.Kind, scenario_kind: scenario.Kind, players: usize, cows: usize, item_count: usize, launched: u64, metrics: []const u8, base: Result) !Result {
     const swarm = run.swarm;
     const server = run.server;
     var result = base;
     result.players = players;
     result.cows = cows;
+    result.items = item_count;
     var problems: std.ArrayList([]const u8) = .empty;
     const newcomers = players - swarm.admitted;
     const opening = swarm.admitted == 0;
@@ -839,6 +862,22 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         if (!try run.wait(120, Run.sawCows)) {
             cows_missing = cows -| swarm.total(.cows_seen);
             try problems.append(allocator, try std.fmt.allocPrint(allocator, "the player saw {d} of {d} cows", .{ swarm.total(.cows_seen), cows }));
+        }
+    }
+    var items_missing: u64 = 0;
+    if (item_count > run.items) {
+        // The step's new items, before warming up, and every item sent to the player: the loop's
+        // built first, beside the player, once it holds a full view.
+        run.phase = "items";
+        if (run.items == 0) {
+            if (!try run.wait(120, Run.viewed)) try problems.append(allocator, "the player had no full view to summon items in");
+            if (scenario_kind == .@"item-loop") try server.buildLoop(swarm.bots[0].origin);
+        }
+        try server.summonItems(allocator, scenario_kind == .@"item-loop", run.items, item_count, swarm.bots[0].origin);
+        run.items = item_count;
+        if (!try run.wait(120, Run.sawItems)) {
+            items_missing = item_count -| swarm.total(.items_seen);
+            try problems.append(allocator, try std.fmt.allocPrint(allocator, "the player saw {d} of {d} items", .{ swarm.total(.items_seen), item_count }));
         }
     }
     if (scenario_kind.travels()) {
@@ -875,6 +914,7 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     const first_received = swarm.total(.bytes_in);
     const first_sent = swarm.total(.bytes_out);
     const first_chunks = swarm.total(.chunks);
+    const first_travel = swarm.total(.item_travel_mm);
     const first_corrections = swarm.total(.corrections);
     const first_latency = swarm.latency(.ping);
     const first_actions = swarm.latency(.action);
@@ -909,6 +949,7 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     window.received_kb_per_s_per_player = window.received_kb_per_s / @as(f64, @floatFromInt(players));
     window.sent_kb_per_s = kilobytes(swarm.total(.bytes_out) - first_sent) / window.seconds;
     window.chunks_per_s = @as(f64, @floatFromInt(swarm.total(.chunks) - first_chunks)) / window.seconds;
+    if (item_count > 0) window.item_blocks_per_s = @as(f64, @floatFromInt(swarm.total(.item_travel_mm) - first_travel)) / 1000 / window.seconds / @as(f64, @floatFromInt(item_count));
     window.disk_read_mb = megabytes(last_usage.disk_read_bytes - first_usage.disk_read_bytes);
     window.disk_write_mb = megabytes(last_usage.disk_write_bytes - first_usage.disk_write_bytes);
     window.mspt = if (kind == .@"lightning-rod")
@@ -952,6 +993,10 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         try std.fmt.allocPrint(allocator, "action acknowledged p99 {d:.0} ms", .{window.action_p99_ms})
     else if (cows_missing != 0)
         try std.fmt.allocPrint(allocator, "the player never got {d} cows", .{cows_missing})
+    else if (items_missing != 0)
+        try std.fmt.allocPrint(allocator, "the player never got {d} items", .{items_missing})
+    else if (scenario_kind == .@"item-loop" and window.item_blocks_per_s < limits.item_blocks_per_s)
+        try std.fmt.allocPrint(allocator, "the items stopped flowing, {d:.2} blocks a second each", .{window.item_blocks_per_s})
     else if (viewless != 0)
         try std.fmt.allocPrint(allocator, "{d} {s} no full view", .{ viewless, if (viewless == 1) "player had" else "players had" })
     else if (corrections != 0)
@@ -1027,7 +1072,7 @@ fn check(allocator: std.mem.Allocator, swarm: *bot.Swarm, kind: scenario.Kind, p
                 try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} saw {d} of {d} other players", .{ each.label(), counters.get(.players_seen), players - 1 })),
             .spread, .build => if (counters.get(.arrived_ns) == 0) try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} never reached its spot", .{each.label()})),
             // Measured when the cows were summoned, before warming up.
-            .explore, .cows, .warp => {},
+            .explore, .cows, .warp, .items, .@"item-loop" => {},
         }
         // Servers acknowledge every edit up to a sequence, often several at once, so the newest
         // acknowledged sequence must keep within a second of the newest edit sent.
@@ -1232,6 +1277,7 @@ test {
     _ = process;
     _ = @import("tile.zig");
     _ = @import("session_server.zig");
+    _ = @import("items.zig");
 }
 
 test "thread times cover the threads of a process" {

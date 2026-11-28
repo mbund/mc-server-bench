@@ -43,16 +43,31 @@ pub const Kind = enum {
     /// No one is online while the server runs ticks back to back over a force loaded sugar cane
     /// farm with idle cows on it, then one player joins to check every cane grew.
     warp,
+    /// One player stands at spawn among items the server summons lying on the ground around them.
+    items,
+    /// One player stands at spawn beside a loop of water over ice that carries the items the
+    /// server summons in it round and round.
+    @"item-loop",
 
     /// What a run's count counts.
     pub fn counted(kind: Kind) []const u8 {
-        return if (kind == .cows) "cows" else "players";
+        return switch (kind) {
+            .cows => "cows",
+            .items, .@"item-loop" => "items",
+            else => "players",
+        };
+    }
+
+    /// Whether the run counts things the server summons around its one player, rather than
+    /// players.
+    pub fn summons(kind: Kind) bool {
+        return kind == .cows or kind == .items or kind == .@"item-loop";
     }
 
     /// Whether bots must reach a place before measuring starts.
     /// Whether the server moves each player to where the scenario starts as it joins.
     pub fn moves(kind: Kind) bool {
-        return kind != .cows and kind != .warp;
+        return !kind.summons() and kind != .warp;
     }
 
     /// Whether a bot holds a full view: where it was moved to for a scenario that moves it,
@@ -62,7 +77,7 @@ pub const Kind = enum {
     }
 
     pub fn travels(kind: Kind) bool {
-        return kind != .explore and kind != .cows and kind != .warp;
+        return kind != .explore and !kind.summons() and kind != .warp;
     }
 
     pub fn description(kind: Kind) []const u8 {
@@ -74,6 +89,8 @@ pub const Kind = enum {
             .build => "Everyone places or breaks a block every tick at a spot of their own near spawn.",
             .cows => "One player stands at spawn while cows are summoned touching on a square spiral around them, more each step, all in view and ticking.",
             .warp => "122,880 ticks back to back with no one online, like `/tick sprint`, over a sugar cane farm with 128 cows. A player then joins to check every cane grew.",
+            .items => "One player stands at spawn while items are summoned lying on the ground around them, a third of a block apart in nine kinds, none within a block of another of its kind, more each step, all within 31 blocks of them, as far as Paper sends items.",
+            .@"item-loop" => "One player stands at spawn beside a loop of water a block wide round a square of 10 by 10, all at one height over blue ice, in glass, that carries the items summoned in it round and round: four stretches of flowing water, each from a sign the items slide through on the ice, more items each step.",
         };
     }
 };
@@ -137,7 +154,7 @@ pub fn startSpot(configuration: bot_module.Configuration, bot: *const Bot, count
         .spread => spreadSpot(bot, configuration.terrain),
         .explore => .{ bot.home()[0], cruise_altitude, bot.home()[2] },
         .build => buildTarget(bot, count),
-        .cows, .warp => null,
+        .cows, .warp, .items, .@"item-loop" => null,
     };
 }
 
@@ -155,7 +172,7 @@ fn arrive(bot: *Bot, target: [3]f64, flying: bool) !bool {
 pub fn step(configuration: bot_module.Configuration, bot: *Bot, count: usize) !void {
     switch (configuration.kind) {
         .idle => try idle(bot),
-        .cows, .warp => try still(bot),
+        .cows, .warp, .items, .@"item-loop" => try still(bot),
         .wander => try wander(bot),
         .spread => try spread(bot, configuration.terrain),
         .explore => try explore(bot),

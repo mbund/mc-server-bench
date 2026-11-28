@@ -37,6 +37,7 @@ pub const read_interval_ns = 5 * std.time.ns_per_ms;
 pub const chunks_per_tick: f32 = 1_000_000;
 pub const entity_player = 156;
 pub const entity_cow = 30;
+pub const entity_item = Version.Registry.entityId("minecraft:item").?;
 
 /// The chunks a bot holds loaded, by position, in a fixed table no larger than a view and the
 /// ring around it ever needs: open addressing, probed linearly, deleted by shifting back.
@@ -258,6 +259,10 @@ pub const Counter = enum {
     cane_short,
     /// Cows of the warp scenario still where they were summoned, as one that never wandered is.
     cows_unmoved,
+    items_seen,
+    /// How far the items the bot keeps track of moved, in millimetres: from one position the
+    /// server sent of each to the next, which every server sends of items flowing, however seldom.
+    item_travel_mm,
     entities_removed,
     edits,
     acks,
@@ -419,6 +424,8 @@ pub const Bot = struct {
     collided: bool = false,
     /// The ground the bot walks on, the swarm's, and how, in `wander`.
     ground: ?*Ground = null,
+    /// Where each item the bot was sent is, by entity, in `item-loop`, to tell how far they flow.
+    item_positions: ?*std.AutoHashMapUnmanaged(i32, [3]f64) = null,
     walk: scenario.Walk = .{},
     /// Where the server first put the bot.
     origin: [3]f64 = @splat(0),
@@ -1049,16 +1056,37 @@ pub const Bot = struct {
         } else if (id == In.packetId(.position)) {
             try self.teleported(worker, reader);
         } else if (id == In.packetId(.spawn_entity)) {
-            _ = try reader.varint();
+            const entity = try reader.varint();
             _ = try reader.take(16);
             const kind = try reader.varint();
             self.counters.add(if (kind == entity_player) .players_seen else .entities_seen, 1);
             if (kind == entity_cow) self.counters.add(.cows_seen, 1);
+            if (kind == entity_item) {
+                self.counters.add(.items_seen, 1);
+                if (self.item_positions) |positions| {
+                    var at: [3]f64 = undefined;
+                    for (&at) |*axis| axis.* = @bitCast(try reader.int(u64));
+                    try positions.put(worker.swarm.allocator, entity, at);
+                }
+            }
             if (kind == entity_cow and worker.swarm.config.kind == .warp) {
                 var at: [3]f64 = undefined;
                 for (&at) |*axis| axis.* = @bitCast(try reader.int(u64));
                 if (farm.atSummonSpot(at)) self.counters.add(.cows_unmoved, 1);
             }
+        } else if (id == In.packetId(.rel_entity_move) or id == In.packetId(.entity_move_look)) {
+            // Moved by eighths of a block over 512, in a tick.
+            if (self.item_positions) |positions| if (positions.getPtr(try reader.varint())) |at| {
+                var to = at.*;
+                for (&to) |*axis| axis.* += @as(f64, @floatFromInt(try reader.int(i16))) / 4096;
+                self.travelled(at, to);
+            };
+        } else if (id == In.packetId(.entity_teleport) or id == In.packetId(.sync_entity_position)) {
+            if (self.item_positions) |positions| if (positions.getPtr(try reader.varint())) |at| {
+                var to: [3]f64 = undefined;
+                for (&to) |*axis| axis.* = @bitCast(try reader.int(u64));
+                self.travelled(at, to);
+            };
         } else if (id == In.packetId(.entity_destroy)) {
             self.counters.add(.entities_removed, @intCast(@max(0, try reader.varint())));
         } else if (id == In.packetId(.acknowledge_player_digging)) {
@@ -1165,6 +1193,14 @@ pub const Bot = struct {
         }
         packet.int(u8, self.flags());
         try self.queue(packet.bytes());
+    }
+
+    /// Counts how far an item moved, from where the bot last knew it to be to `to`, and keeps `to`.
+    fn travelled(self: *Bot, at: *[3]f64, to: [3]f64) void {
+        var squared: f64 = 0;
+        for (at.*, to) |from, next| squared += (next - from) * (next - from);
+        self.counters.add(.item_travel_mm, @intFromFloat(@sqrt(squared) * 1000));
+        at.* = to;
     }
 
     /// Whether the bot is on the ground and walked into something, as its movement says.
@@ -1549,6 +1585,11 @@ pub const Swarm = struct {
                 .random = .init(0x5eed_0000 + index),
                 .ground = self.ground,
             };
+            if (config.kind == .@"item-loop") {
+                const positions = try allocator.create(std.AutoHashMapUnmanaged(i32, [3]f64));
+                positions.* = .empty;
+                bot.item_positions = positions;
+            }
             bot.name_len = @intCast((try std.fmt.bufPrint(&bot.name, "bot_{d}", .{index})).len);
         }
         for (self.workers, 0..) |*worker, index| {

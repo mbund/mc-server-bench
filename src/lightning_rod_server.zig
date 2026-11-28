@@ -11,6 +11,7 @@ const chunks = @import("chunks");
 const Chunks = chunks.Chunks;
 const Domains = @import("domains").domains.Domains;
 const farm = @import("farm.zig");
+const items = @import("items.zig");
 const Players = @import("players").players.Players;
 const Streaming = @import("terrain").streaming.Streaming;
 const connection_plugins = @import("connection").plugins;
@@ -25,8 +26,8 @@ pub fn main(init: std.process.Init) !void {
     var memory = lightning_rod.Memory.init(lightning_rod.system.huge_page_allocator, init.io);
     defer memory.deinit();
     const allocator = memory.allocator("bootstrap");
-    // The bench passes the room it gives every server for the run, room for the most cows it
-    // spawns, and whether sessions are encrypted.
+    // The bench passes the room it gives every server for the run, room for the most cows or
+    // items it summons, and whether sessions are encrypted.
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
     if (arguments.len != 4) return error.MissingArguments;
     const max_players = try std.fmt.parseInt(usize, arguments[1], 10);
@@ -48,6 +49,7 @@ pub fn main(init: std.process.Init) !void {
             lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration{ .memory = entity_memory }),
         }),
         lightning_rod.plugin.configured(Cows, Cows.Configuration{}),
+        lightning_rod.plugin.configured(Items, Items.Configuration{}),
         lightning_rod.plugin.configured(Teleports, Teleports.Configuration{}),
         lightning_rod.plugin.configured(lightning_rod.TickRate, lightning_rod.TickRate.Configuration{}),
         lightning_rod.plugin.configured(Farm, Farm.Configuration{}),
@@ -241,6 +243,89 @@ const Teleports = struct {
             if (std.mem.eql(u8, player.name[0..player.name_len], name)) return player;
         }
         return null;
+    }
+};
+
+/// Summons the item scenarios' items, the same the bench summons on servers with a console: lying
+/// on the ground around the first player, or in the loop beside them, which it builds as the
+/// loop's first items come, as the fills do. As many as the items file in the server's directory
+/// says, read once a second, around where the player stood when the first of them came.
+const Items = struct {
+    pub const id = "mc_server_bench:items";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { dropped: *vanilla.ItemEntities, inventories: @FieldType(vanilla.ItemEntities.Dependencies, "inventories"), chunks: *Chunks, players: *Players };
+
+    deps: Dependencies,
+    ticks: u64 = 0,
+    spawned: usize = 0,
+    centre: ?[3]f64 = null,
+    world: u32 = 0,
+    built: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Items {
+        const self = try allocator.create(Items);
+        self.* = .{ .deps = deps };
+        return self;
+    }
+
+    pub fn tick(self: *Items, io: std.Io) !void {
+        self.ticks += 1;
+        if (self.ticks % 20 != 0) return;
+        var buffer: [32]u8 = undefined;
+        const text = std.Io.Dir.cwd().readFile(io, config.items_file, &buffer) catch return;
+        var fields = std.mem.tokenizeAny(u8, text, " \n");
+        const loop = std.mem.eql(u8, fields.next() orelse return, "loop");
+        const wanted = std.fmt.parseInt(usize, fields.next() orelse return, 10) catch return;
+        if (wanted <= self.spawned) return;
+        if (self.centre == null) {
+            const slots = self.deps.players.activeSlots();
+            if (slots.len == 0) return;
+            const player = &self.deps.players.records[slots[0]];
+            self.centre = .{ player.position.x, player.position.y, player.position.z };
+            self.world = player.world;
+        }
+        const base = items.loopBase(self.centre.?);
+        if (loop and !self.built) {
+            try self.build(base);
+            self.built = true;
+        }
+        var requests: [128]vanilla.ItemEntities.Spawn = undefined;
+        var output: [128]u64 = undefined;
+        while (self.spawned < wanted) {
+            const count = @min(requests.len, wanted - self.spawned);
+            for (requests[0..count], self.spawned..) |*request, index| request.* = if (loop) .{
+                .world = self.world,
+                .position = items.loopPosition(index, base),
+                .stack = .{ .item = try self.define(items.loop_kind), .count = 1 },
+                .metadata = .{ .age = items.loop_age, .pickup_delay = items.loop_pickup_delay },
+            } else .{
+                .world = self.world,
+                .position = items.groundPosition(index, self.centre.?),
+                .stack = .{ .item = try self.define(items.groundKind(index)), .count = 1 },
+                .metadata = .{ .age = items.ground_age, .pickup_delay = 0 },
+            };
+            try self.deps.dropped.createMany(requests[0..count], output[0..count]);
+            self.spawned += count;
+        }
+    }
+
+    fn define(self: *Items, name: []const u8) !@FieldType(@FieldType(vanilla.ItemEntities.Spawn, "stack"), "item") {
+        return vanilla.item_data.define(self.deps.inventories, @intCast(protocol_set.registry.itemId(name) orelse return error.UnknownItem), &.{});
+    }
+
+    /// The loop's blocks, in the order the fills place them.
+    fn build(self: *Items, base: [3]i32) !void {
+        for (items.loop_fills) |fill| {
+            const block: u16 = @intCast(protocol_set.registry.blockStateId(fill.state orelse fill.block) orelse return error.UnknownBlockState);
+            var x = fill.from[0];
+            while (x <= fill.to[0]) : (x += 1) {
+                var y = fill.from[1];
+                while (y <= fill.to[1]) : (y += 1) {
+                    var z = fill.from[2];
+                    while (z <= fill.to[2]) : (z += 1) try self.deps.chunks.setBlock(self.world, .{ .x = base[0] + x, .y = base[1] + y, .z = base[2] + z }, block);
+                }
+            }
+        }
     }
 };
 
