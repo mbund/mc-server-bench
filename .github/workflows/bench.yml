@@ -166,7 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: key
-        run: echo "key=pumpkin-$( (git rev-parse HEAD:servers/pumpkin; echo "$MC_SERVER_BENCH_CPU"; awk '/^if wants pumpkin; then/,/^fi$/' setup.sh) | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
+        run: echo "key=pumpkin-$( (git rev-parse HEAD:servers/pumpkin; echo "$MC_SERVER_BENCH_CPU"; awk '/^if wants pumpkin; then/,/^fi$/' setup.sh; cat patches/pumpkin-*.patch) | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache/restore@v5
         with:

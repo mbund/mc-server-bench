@@ -1,0 +1,192 @@
+diff --git a/crates/pumpkin/src/entity/item.rs b/crates/pumpkin/src/entity/item.rs
+index 71cee3ab3..03e26c5e4 100644
+--- a/crates/pumpkin/src/entity/item.rs
++++ b/crates/pumpkin/src/entity/item.rs
+@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+ use std::sync::{
+     Arc, Mutex,
+     atomic::{
+-        AtomicBool, AtomicU8, AtomicU32,
++        AtomicBool, AtomicI16, AtomicI32,
+         Ordering::{self},
+     },
+ };
+@@ -29,11 +29,13 @@ use super::{Entity, EntityBase, living::LivingEntity, player::Player};
+ 
+ pub struct ItemEntity {
+     entity: Entity,
+-    item_age: AtomicU32,
++    /// Vanilla's age, a short in its NBT, counting up to the despawn; negative ages last longer.
++    item_age: AtomicI32,
+     // These cannot be atomic values because we mutate their state based on what they are; we run
+     // into the ABA problem
+     item_stack: Mutex<ItemStack>,
+-    pickup_delay: AtomicU8,
++    /// Vanilla's pickup delay, a short in its NBT; 32767 never counts down.
++    pickup_delay: AtomicI16,
+     health: AtomicF32,
+     never_despawn: AtomicBool,
+     never_pickup: AtomicBool,
+@@ -79,7 +81,13 @@ impl Drop for ItemMergeReservation<'_> {
+     }
+ }
+ 
+-const ITEM_UPDATE_INTERVAL: u32 = 20;
++const ITEM_UPDATE_INTERVAL: i32 = 20;
++
++/// Vanilla's pickup delay of an item that can never be picked up, which never merges either.
++const INFINITE_PICKUP_DELAY: i16 = 32767;
++
++/// Vanilla's age of an item that never despawns.
++const INFINITE_LIFETIME: i16 = -32768;
+ 
+ impl ItemEntity {
+     pub fn new(entity: Entity, item_stack: ItemStack) -> Self {
+@@ -100,8 +108,8 @@ impl ItemEntity {
+         Self {
+             entity,
+             item_stack: Mutex::new(item_stack),
+-            item_age: AtomicU32::new(0),
+-            pickup_delay: AtomicU8::new(10), // Vanilla pickup delay is 10 ticks
++            item_age: AtomicI32::new(0),
++            pickup_delay: AtomicI16::new(10), // Vanilla pickup delay is 10 ticks
+             health: AtomicF32::new(5.0),
+             never_despawn: AtomicBool::new(false),
+             never_pickup: AtomicBool::new(false),
+@@ -113,7 +121,7 @@ impl ItemEntity {
+         entity: Entity,
+         item_stack: ItemStack,
+         velocity: Vector3<f64>,
+-        pickup_delay: u8,
++        pickup_delay: i16,
+     ) -> Self {
+         entity.velocity.store(velocity);
+         entity.yaw.store(rand::random::<f32>() * 360.0);
+@@ -128,8 +136,8 @@ impl ItemEntity {
+         Self {
+             entity,
+             item_stack: Mutex::new(item_stack),
+-            item_age: AtomicU32::new(0),
+-            pickup_delay: AtomicU8::new(pickup_delay), // Vanilla pickup delay is 10 ticks
++            item_age: AtomicI32::new(0),
++            pickup_delay: AtomicI16::new(pickup_delay), // Vanilla pickup delay is 10 ticks
+             health: AtomicF32::new(5.0),
+             never_despawn: AtomicBool::new(false),
+             never_pickup: AtomicBool::new(false),
+@@ -143,8 +151,8 @@ impl ItemEntity {
+         Self {
+             entity,
+             item_stack: Mutex::new(ItemStack::new(1, &pumpkin_data::item::Item::AIR)),
+-            item_age: AtomicU32::new(0),
+-            pickup_delay: AtomicU8::new(0),
++            item_age: AtomicI32::new(0),
++            pickup_delay: AtomicI16::new(0),
+             health: AtomicF32::new(5.0),
+             never_despawn: AtomicBool::new(false),
+             never_pickup: AtomicBool::new(false),
+@@ -156,11 +164,11 @@ impl ItemEntity {
+         &self.item_stack
+     }
+ 
+-    pub fn get_pickup_delay(&self) -> u8 {
++    pub fn get_pickup_delay(&self) -> i16 {
+         self.pickup_delay.load(Ordering::Relaxed)
+     }
+ 
+-    pub fn set_pickup_delay(&self, pickup_delay: u8) {
++    pub fn set_pickup_delay(&self, pickup_delay: i16) {
+         self.pickup_delay.store(pickup_delay, Ordering::Relaxed);
+     }
+ 
+@@ -173,7 +181,9 @@ impl ItemEntity {
+             return false;
+         };
+ 
++        // As vanilla's isMergable: an item that can never be picked up never merges either.
+         item_stack.item_count < item_stack.get_max_stack_size()
++            && self.pickup_delay.load(Ordering::Relaxed) != INFINITE_PICKUP_DELAY
+     }
+ 
+     pub fn try_merge(&self) {
+@@ -370,7 +380,8 @@ impl ItemEntity {
+     fn decrement_pickup_delay(&self) {
+         self.pickup_delay
+             .try_update(Ordering::Relaxed, Ordering::Relaxed, |val| {
+-                Some(val.saturating_sub(1))
++                // As vanilla: an infinite delay never counts down.
++                (val > 0 && val != INFINITE_PICKUP_DELAY).then(|| val - 1)
+             })
+             .ok();
+     }
+@@ -425,12 +436,8 @@ impl ItemEntity {
+             || move_velo.horizontal_length_squared() > 1.0e-5;
+ 
+         if !tick_move {
+-            let Ok(item_age) = i32::try_from(self.item_age.load(Ordering::Relaxed)) else {
+-                entity.remove();
+-                return None;
+-            };
+-
+-            tick_move = (item_age + entity.entity_id) % 4 == 0;
++            let item_age = self.item_age.load(Ordering::Relaxed);
++            tick_move = item_age.wrapping_add(entity.entity_id) % 4 == 0;
+         }
+ 
+         Some(tick_move)
+@@ -498,7 +505,7 @@ impl ItemEntity {
+             2
+         };
+ 
+-        if age.is_multiple_of(n) && self.can_merge() {
++        if age % n == 0 && self.can_merge() {
+             self.try_merge();
+         }
+ 
+@@ -519,7 +526,8 @@ impl ItemEntity {
+             && self
+                 .item_age
+                 .load(Ordering::Relaxed)
+-                .is_multiple_of(ITEM_UPDATE_INTERVAL);
++                % ITEM_UPDATE_INTERVAL
++                == 0;
+ 
+         if position_dirty || velocity_dirty {
+             entity.send_pos_rot();
+@@ -695,11 +703,13 @@ impl EntityBase for ItemEntity {
+         item.write_item_stack(&mut item_compound);
+         nbt.put_compound("Item", item_compound);
+ 
+-        nbt.put_short("Age", self.item_age.load(Ordering::Relaxed) as i16);
+-        nbt.put_short(
+-            "PickupDelay",
+-            self.pickup_delay.load(Ordering::Relaxed) as i16,
+-        );
++        let age = if self.never_despawn.load(Ordering::Relaxed) {
++            INFINITE_LIFETIME
++        } else {
++            self.item_age.load(Ordering::Relaxed) as i16
++        };
++        nbt.put_short("Age", age);
++        nbt.put_short("PickupDelay", self.pickup_delay.load(Ordering::Relaxed));
+         nbt.put_short("Health", self.health.load(Relaxed) as i16);
+     }
+ 
+@@ -715,12 +725,15 @@ impl EntityBase for ItemEntity {
+         }
+ 
+         // Vanilla stores Age as a short
+-        self.item_age
+-            .store(nbt.get_short("Age").unwrap_or(0) as u32, Ordering::Relaxed);
++        // Vanilla stores Age as a short, which may be negative, and -32768 never despawns
++        let age = nbt.get_short("Age").unwrap_or(0);
++        self.never_despawn
++            .store(age == INFINITE_LIFETIME, Ordering::Relaxed);
++        self.item_age.store(i32::from(age), Ordering::Relaxed);
+ 
+         // Vanilla stores PickupDelay as a short
+         if let Some(delay) = nbt.get_short("PickupDelay") {
+-            self.pickup_delay.store(delay as u8, Ordering::Relaxed);
++            self.pickup_delay.store(delay, Ordering::Relaxed);
+         }
+ 
+         // Vanilla stores Health as a short

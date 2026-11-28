@@ -105,6 +105,11 @@ done
 # release when its pinned commit was made, rather than whichever is latest on the day.
 if wants pumpkin; then
   git submodule update --init --recursive servers/pumpkin
+  # Its items keep their age unsigned and their pickup delay in a byte, so an item summoned with a
+  # negative age, as lasting longer, is gone the next tick, and one never to be picked up merges.
+  for patch in "$root/patches/pumpkin-item-age.patch"; do
+    git -C servers/pumpkin apply --reverse --check "$patch" 2>/dev/null || git -C servers/pumpkin apply "$patch"
+  done
   rust=1.98.0
   if command -v rustup > /dev/null; then rustup toolchain install --profile minimal "$rust"; fi
   (cd servers/pumpkin && RUSTUP_TOOLCHAIN=$rust RUST_MIN_STACK=1073741824 RUSTFLAGS="${rust_flags[*]}" cargo build --release)
