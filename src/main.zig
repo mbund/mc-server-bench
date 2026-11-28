@@ -441,6 +441,10 @@ const Run = struct {
     moved: []bool = &.{},
     move_from: usize = 0,
     move_error: ?anyerror = null,
+    /// The most memory the server may hold, past which the machine itself would run out, and the
+    /// most it held once it went past.
+    memory_limit_mb: f64 = std.math.inf(f64),
+    memory_over_mb: f64 = 0,
 
     /// Moves each new player to where its scenario starts as soon as it joined and the server
     /// handled its first action, so players arrive a join apart, as joining ones do, the same
@@ -488,7 +492,11 @@ const Run = struct {
         while (now() < until) {
             if (self.server.exited.load(.acquire)) return error.ServerExited;
             if (done) |condition| if (condition(self)) return true;
-            if (now() - self.last_sample_ns >= std.time.ns_per_s) try self.sample();
+            if (now() - self.last_sample_ns >= std.time.ns_per_s) {
+                try self.sample();
+                // Ends the step before the machine runs out, which would stop the bench with it.
+                if (self.memory_over_mb > 0) return error.MemoryLimit;
+            }
             if (std.mem.eql(u8, self.phase, "measure") and now() - self.last_query_ns >= 5 * std.time.ns_per_s) {
                 // Vanilla's report covers the last 100 ticks, so one every five seconds covers all.
                 self.last_query_ns = now();
@@ -517,6 +525,8 @@ const Run = struct {
             .playing = self.swarm.count(.play),
             .chunks = self.swarm.total(.chunks),
         });
+        const held = megabytes(taken.rss_bytes);
+        if (held > self.memory_limit_mb) self.memory_over_mb = held;
     }
 
     fn joined(self: *Run) bool {
@@ -611,7 +621,7 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
         _ = linux.close(fd);
     };
     const swarm = try bot.Swarm.init(allocator, .{ .port = config.port, .kind = scenario_kind, .terrain = settings.terrain, .join_interval_ns = settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .dump = dump, .failed_frames = failed_frames }, if (summoning) 1 else most, settings.bot_threads.?);
-    var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched };
+    var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched, .memory_limit_mb = host.memory_mb * limits.memory_share };
     try swarm.start();
     var swarm_stopped = false;
     defer if (!swarm_stopped) swarm.stop();
@@ -627,7 +637,12 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
             broken.players = players;
             broken.cows = cows;
             broken.items = item_count;
-            broken.limit = if (err == error.ServerExited) "the server exited" else @errorName(err);
+            broken.limit = switch (err) {
+                error.ServerExited => "the server exited",
+                error.MemoryLimit => try std.fmt.allocPrint(allocator, "the server held {d:.1} GB of the machine's {d:.1}", .{ run.memory_over_mb / 1024, host.memory_mb / 1024 }),
+                else => @errorName(err),
+            };
+            broken.peak_rss_mb = run.memory_over_mb;
             broken.problems = try allocator.dupe([]const u8, &.{broken.limit});
             break :failed broken;
         };
@@ -791,7 +806,7 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         _ = linux.close(fd);
     };
     const swarm = try bot.Swarm.init(allocator, .{ .port = config.port, .kind = .warp, .terrain = settings.terrain, .join_interval_ns = settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .failed_frames = failed_frames }, 1, 1);
-    var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched };
+    var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched, .memory_limit_mb = host.memory_mb * limits.memory_share };
     try swarm.start();
     swarm.admit(1);
     run.phase = "check";

@@ -55,6 +55,9 @@ pub const limits = struct {
     /// break the other limits themselves. A step that reaches it measured the bots rather than the
     /// server, so it ends the run as inconclusive rather than as the server's limit.
     pub const bot_cpu = 0.70;
+    /// The server holding this share of the machine's memory, past which the machine itself, bots
+    /// and all, would soon run out, and CI stops its runner, with nothing kept of the run.
+    pub const memory_share = 0.90;
     /// Items in the loop moving this slowly, in blocks a second each from the positions the
     /// player gets: items the water no longer carries, which the scenario would no longer measure.
     /// Items flowing round go several blocks a second, items at rest none.
