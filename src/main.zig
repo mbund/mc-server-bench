@@ -985,6 +985,9 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     var viewless: usize = 0;
     for (swarm.joining()) |*each| viewless += @intFromBool(each.phase.load(.acquire) != .failed and !scenario_kind.heldView(&each.counters));
     const corrections = swarm.total(.corrections) - first_corrections;
+    // Items never despawn or merge in a run, and the player is the only other entity, so any
+    // entity removed is an item the server lost.
+    const items_removed = if (item_count > 0) swarm.total(.entities_removed) else 0;
     const broken: []const u8 = if (failed != 0)
         try std.fmt.allocPrint(allocator, "{d} {s} disconnected", .{ failed, if (failed == 1) "player was" else "players were" })
     else if (window.tps < limits.tps)
@@ -995,6 +998,8 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         try std.fmt.allocPrint(allocator, "the player never got {d} cows", .{cows_missing})
     else if (items_missing != 0)
         try std.fmt.allocPrint(allocator, "the player never got {d} items", .{items_missing})
+    else if (items_removed != 0)
+        try std.fmt.allocPrint(allocator, "the server removed {d} items", .{items_removed})
     else if (scenario_kind == .@"item-loop" and window.item_blocks_per_s < limits.item_blocks_per_s)
         try std.fmt.allocPrint(allocator, "the items stopped flowing, {d:.2} blocks a second each", .{window.item_blocks_per_s})
     else if (viewless != 0)

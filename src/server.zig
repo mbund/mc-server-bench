@@ -417,11 +417,16 @@ pub const Server = struct {
         const base = items.loopBase(centre);
         var buffer: [192]u8 = undefined;
         const before = self.fills.load(.acquire);
-        for (items.loop_fills) |fill| try self.console(try std.fmt.bufPrint(&buffer, "fill {d} {d} {d} {d} {d} {d} {s}", .{
-            base[0] + fill.from[0], base[1] + fill.from[1], base[2] + fill.from[2],
-            base[0] + fill.to[0],   base[1] + fill.to[1],   base[2] + fill.to[2],
-            fill.block,
-        }));
+        for (items.loop_fills) |fill| {
+            const from: [3]i32 = .{ base[0] + fill.from[0], base[1] + fill.from[1], base[2] + fill.from[2] };
+            const to: [3]i32 = .{ base[0] + fill.to[0], base[1] + fill.to[1], base[2] + fill.to[2] };
+            // A single block is set, as Pumpkin's fill writes blocks without placing them, which
+            // leaves its water still.
+            try self.console(try if (std.meta.eql(from, to))
+                std.fmt.bufPrint(&buffer, "setblock {d} {d} {d} {s}", .{ from[0], from[1], from[2], fill.block })
+            else
+                std.fmt.bufPrint(&buffer, "fill {d} {d} {d} {d} {d} {d} {s}", .{ from[0], from[1], from[2], to[0], to[1], to[2], fill.block }));
+        }
         if (!try self.waitUntil(&self.fills, before + @as(u32, items.loop_fills.len), 60)) return error.LoopNotBuilt;
     }
 
@@ -509,8 +514,9 @@ pub const Server = struct {
     /// Reads vanilla's tick query lines: "Average time per tick: 0.2ms" and then
     /// "Percentiles: P50: 0.2ms P95: 0.2ms P99: 2.1ms".
     fn parse(self: *Server, line: []const u8) void {
-        // Vanilla answers a fill "Successfully filled 30 block(s)", Pumpkin "30 blocks filled".
-        if (std.mem.indexOf(u8, line, "Successfully filled") != null or std.mem.indexOf(u8, line, " blocks filled") != null) _ = self.fills.fetchAdd(1, .release);
+        // Vanilla answers a fill "Successfully filled 30 block(s)", Pumpkin "30 blocks filled",
+        // and a setblock "Changed the block at 1, 2, 3" and "Block placed".
+        if (std.mem.indexOf(u8, line, "Successfully filled") != null or std.mem.indexOf(u8, line, " blocks filled") != null or std.mem.indexOf(u8, line, "Changed the block at") != null or std.mem.indexOf(u8, line, "Block placed") != null) _ = self.fills.fetchAdd(1, .release);
         if (std.mem.indexOf(u8, line, "Summoned new") != null) _ = self.summons.fetchAdd(1, .release);
         // 26.2 answers "The game time is 1185 tick(s)", older releases "The time is 1185".
         if (number(line, "The game time is ") orelse number(line, "The time is ")) |time| {
