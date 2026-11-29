@@ -1,0 +1,35 @@
+name: Publish charts
+description: >
+  Commits a report's charts to the charts branch, in a folder of their own, which serves them as
+  images its markdown can show. Needs permission to write the repository's contents.
+inputs:
+  from:
+    description: The directory the charts are in.
+    required: true
+  folder:
+    description: The folder on the charts branch they go in, which the report's charts URL names.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        ls "${{ inputs.from }}"/*.svg > /dev/null 2>&1 || exit 0
+        root=$(mktemp -d)/charts
+        if git fetch --depth=1 origin charts; then
+          git worktree add "$root" FETCH_HEAD
+        else
+          git worktree add --orphan -b charts "$root"
+        fi
+        mkdir -p "$root/${{ inputs.folder }}"
+        cp "${{ inputs.from }}"/*.svg "$root/${{ inputs.folder }}/"
+        cd "$root"
+        git add "${{ inputs.folder }}"
+        git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "charts: ${{ inputs.folder }}"
+        # Jobs finishing together each add their own folder, so a push that lost the race takes
+        # the others' first.
+        for _ in 1 2 3 4; do
+          git push origin HEAD:charts && exit 0
+          git pull --rebase --depth=1 origin charts
+        done
+        git push origin HEAD:charts

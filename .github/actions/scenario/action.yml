@@ -94,12 +94,41 @@ runs:
       run: ./setup.sh tile
     - shell: bash
       run: MC_SERVER_BENCH_BUILT=1 "scenarios/${{ inputs.scenario }}.sh" --terrain=${{ inputs.terrain }} --repeat=${{ inputs.repeat }}
-    - uses: actions/upload-artifact@v7
+    # Whatever results there are, also of a scenario that failed partway.
+    - if: always()
+      uses: actions/upload-artifact@v7
       with:
         name: results-${{ inputs.scenario }}-${{ inputs.terrain }}-${{ inputs.repeat }}
         path: runs/standard/results.jsonl
+    # This scenario's own report in its summary, charts and all, to read as soon as it is done,
+    # before every other scenario is and the whole run's report comes. Its charts have a folder
+    # of their own beside the whole run's, as every report has a startup chart of its own.
+    - if: always()
+      id: report
+      shell: bash
+      run: |
+        [ -s runs/standard/results.jsonl ] || exit 0
+        folder="${{ github.run_id }}/${{ inputs.scenario }}-${{ inputs.terrain }}-${{ inputs.repeat }}"
+        ./zig-out/bin/bench report runs/standard --charts-url="https://raw.githubusercontent.com/${{ github.repository }}/charts/$folder"
+        cat runs/standard/report.md >> "$GITHUB_STEP_SUMMARY"
+        echo "folder=$folder" >> "$GITHUB_OUTPUT"
+    - if: always() && steps.report.outputs.folder != ''
+      # A chart that could not be published costs the report its images, not the scenario its run.
+      continue-on-error: true
+      uses: ./.github/actions/publish-charts
+      with:
+        from: runs/standard/charts
+        folder: ${{ steps.report.outputs.folder }}
+    - if: always() && steps.report.outputs.folder != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: report-${{ inputs.scenario }}-${{ inputs.terrain }}-${{ inputs.repeat }}
+        path: |
+          runs/standard/report.md
+          runs/standard/charts
     # Every server's own log of its runs, to see from the server's side what went wrong.
-    - uses: actions/upload-artifact@v7
+    - if: always()
+      uses: actions/upload-artifact@v7
       with:
         name: logs-${{ inputs.scenario }}-${{ inputs.terrain }}-${{ inputs.repeat }}
         path: runs/standard/**/server.log

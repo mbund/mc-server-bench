@@ -417,6 +417,9 @@ jobs:
   idle-real:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -429,6 +432,9 @@ jobs:
   idle-flat:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -441,6 +447,9 @@ jobs:
   wander-real:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -453,6 +462,9 @@ jobs:
   wander-flat:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -465,6 +477,9 @@ jobs:
   spread-tiled:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-tiled, steel-tiled]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -477,6 +492,9 @@ jobs:
   spread-wide:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-wide, import-wide, steel-wide]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -489,6 +507,9 @@ jobs:
   explore:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -501,6 +522,9 @@ jobs:
   build:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -513,6 +537,9 @@ jobs:
   cows:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -525,6 +552,9 @@ jobs:
   items:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -537,6 +567,9 @@ jobs:
   item-loop:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -549,6 +582,9 @@ jobs:
   warp:
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
@@ -582,24 +618,10 @@ jobs:
           cat results/*/results.jsonl > runs/standard/results.jsonl
           ./zig-out/bin/bench report runs/standard --charts-url="https://raw.githubusercontent.com/${{ github.repository }}/charts/${{ github.run_id }}"
           cat runs/standard/report.md >> "$GITHUB_STEP_SUMMARY"
-      - run: |
-          if git fetch --depth=1 origin charts; then
-            git worktree add charts-branch FETCH_HEAD
-          else
-            git worktree add --orphan -b charts charts-branch
-          fi
-          cd charts-branch
-          mkdir -p "${{ github.run_id }}"
-          cp ../runs/standard/charts/*.svg "${{ github.run_id }}/"
-          git add "${{ github.run_id }}"
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "charts: run ${{ github.run_id }}"
-          # Runs finishing together each add their own folder, so a push that lost the race
-          # takes the other's first.
-          for _ in 1 2; do
-            git push origin HEAD:charts && exit 0
-            git pull --rebase --depth=1 origin charts
-          done
-          git push origin HEAD:charts
+      - uses: ./.github/actions/publish-charts
+        with:
+          from: runs/standard/charts
+          folder: ${{ github.run_id }}
       - uses: actions/upload-artifact@v7
         with:
           name: report
