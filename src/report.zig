@@ -81,7 +81,8 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         \\- **KB/s** is what a bot received in the measured window, after joining and warming up.
         \\- **KB/chunk** and **Chunks** count chunk packets over the whole run.
         \\- **CPU ms/tick** is the CPU time of every server thread, measured from outside the server.
-        \\- **mspt** is the server's own tick time, n/a where the server does not report it.
+        \\- **mspt** is the server's own tick time, n/a where the server does not report it. Folia's
+        \\  is its busiest region's, over the last 15 seconds of each report, with no p99.
         \\- **Disk MB** is what the server wrote in the measured window, and **World MB** its world
         \\  on disk afterwards, caches included.
         \\
@@ -435,7 +436,10 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
             chunks / present,
             number(run, &.{ "window", "cpu_ms_per_tick" }),
         });
-        if (reported) {
+        // Folia's region reports give a mean alone.
+        if (std.mem.eql(u8, text(run, &.{ "window", "mspt", "source" }), "region report")) {
+            try writer.print("{d:.2} | n/a | ", .{number(run, &.{ "window", "mspt", "mean_ms" })});
+        } else if (reported) {
             try writer.print("{d:.2} | {d:.2} | ", .{ number(run, &.{ "window", "mspt", "mean_ms" }), number(run, &.{ "window", "mspt", "p99_ms" }) });
         } else try writer.writeAll("n/a | n/a | ");
         try writer.print("{d:.1} | ", .{number(run, &.{ "window", "tps" })});

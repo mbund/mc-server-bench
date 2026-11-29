@@ -196,6 +196,8 @@ pub const TickReport = struct {
     p50_ms: f64,
     p95_ms: f64,
     p99_ms: f64,
+    /// Whether the report had percentiles, which Folia's has not.
+    percentiles: bool = true,
 };
 
 pub const Server = struct {
@@ -210,6 +212,8 @@ pub const Server = struct {
     report_count: usize = 0,
     /// The mean of a report seen before its percentiles came.
     pending_mean: ?f64 = null,
+    /// Folia's health report began, and its busiest region's line is still to come.
+    health_pending: bool = false,
     exited: std.atomic.Value(bool) = .init(false),
     /// What Lightning Rod's teleports file holds, one line a request.
     teleports: std.ArrayList(u8) = .empty,
@@ -446,6 +450,9 @@ pub const Server = struct {
 
     /// Asks for a tick report, which arrives in the log a moment later.
     pub fn queryTicks(self: *Server) !void {
+        // Folia ticks each region on its own thread and has no tick query, but reports how each
+        // region ticks.
+        if (self.options.kind == .folia) return self.console("tps");
         if (self.options.kind.queriesTicks()) try self.console("tick query");
     }
 
@@ -520,6 +527,24 @@ pub const Server = struct {
         if (number(line, "The game time is ") orelse number(line, "The time is ")) |time| {
             self.game_time.store(@intFromFloat(time), .release);
             _ = self.game_times.fetchAdd(1, .release);
+            return;
+        }
+        // Folia answers `tps` with a health report that lists its busiest regions first, each with
+        // a line over the last 15 seconds: "5.2% util at 2.61 MSPT at 20.00 TPS". The busiest
+        // region's tick time is the server's, as the slowest region is what falls behind first,
+        // and where players keep together it is the only region.
+        if (std.mem.indexOf(u8, line, "Server Health Report") != null) {
+            self.health_pending = true;
+            return;
+        }
+        if (self.health_pending and std.mem.indexOf(u8, line, "% util at") != null and std.mem.indexOf(u8, line, " MSPT at") != null) {
+            const mspt = number(line, "util at ") orelse return;
+            self.health_pending = false;
+            lock(&self.mutex);
+            defer self.mutex.unlock();
+            if (self.report_count == self.reports.len) return;
+            self.reports[self.report_count] = .{ .at_ns = now(), .mean_ms = mspt, .p50_ms = 0, .p95_ms = 0, .p99_ms = 0, .percentiles = false };
+            self.report_count += 1;
             return;
         }
         if (number(line, "Average time per tick: ")) |mean| {
@@ -799,6 +824,7 @@ test "tick report lines parse with and without color codes" {
     try std.testing.expectEqual(@as(?f64, 0.2), number("Average time per tick: 0.2ms (Target: 50.0ms)", "Average time per tick: "));
     try std.testing.expectEqual(@as(?f64, 2.1), number("[INFO]: Percentiles: P50: 0.2ms P95: 0.2ms P99: \x1b[32m2.1ms. Sample: 100", "P99: "));
     try std.testing.expectEqual(@as(?f64, null), number("Done (0.497s)!", "P50: "));
+    try std.testing.expectEqual(@as(?f64, 2.61), number("    \x1b[38;2;30;204;83m5.2\x1b[38;2;48;145;237m% util at \x1b[38;2;30;204;83m2.61\x1b[38;2;48;145;237m MSPT at 20.00 TPS", "util at "));
 }
 
 /// Replaces the value of the first `key = value` line of a TOML text.

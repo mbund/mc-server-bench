@@ -235,8 +235,9 @@ pub const Sample = struct {
 };
 
 pub const Mspt = struct {
-    /// Where the numbers come from: the server's own tick query, its exported tick samples, or
-    /// nothing when the server reports neither.
+    /// Where the numbers come from: the server's own tick query, its exported tick samples, Folia's
+    /// report of its busiest region, which has no percentiles, or nothing when the server reports
+    /// none.
     source: []const u8 = "none",
     mean_ms: f64 = 0,
     p50_ms: f64 = 0,
@@ -1204,13 +1205,14 @@ fn reportedTicks(server: *Server, from_ns: u64, to_ns: u64) Mspt {
     var reports: [256]server_module.TickReport = undefined;
     const count = server.tickReports(from_ns, to_ns, &reports);
     if (count == 0) return .{};
-    var mspt: Mspt = .{ .source = "tick query" };
+    // Folia's region reports have no percentiles, only the busiest region's mean.
+    var mspt: Mspt = .{ .source = if (reports[0].percentiles) "tick query" else "region report" };
     for (reports[0..count]) |entry| {
         mspt.mean_ms += entry.mean_ms;
         mspt.p50_ms += entry.p50_ms;
         mspt.p95_ms += entry.p95_ms;
         mspt.p99_ms += entry.p99_ms;
-        mspt.max_ms = @max(mspt.max_ms, entry.p99_ms);
+        mspt.max_ms = @max(mspt.max_ms, if (entry.percentiles) entry.p99_ms else entry.mean_ms);
     }
     // Each report covers the same hundred ticks, so their mean is the mean of the window.
     const n: f64 = @floatFromInt(count);
