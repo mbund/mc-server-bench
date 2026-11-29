@@ -32,6 +32,8 @@ pub const measures = [_]Measure{
     // Memory reads against the machine's, up to all of it, doubling at every line.
     .{ .title = "Peak memory", .unit = "GB", .path = &.{"peak_rss_mb"}, .factor = 1.0 / 1024.0, .scale = .log2 },
     .{ .title = "Action acknowledged p99", .unit = "ms", .path = &.{ "window", "action_p99_ms" }, .limit = .{ .value = config.limits.action_p99_ms, .label = "limit" } },
+    // In a join burst alone, as no other scenario times one.
+    .{ .title = "Slowest join to first chunk", .unit = "s", .path = &.{ "burst", "first_chunk_max_s" } },
 };
 
 /// A value marked across a panel with a dashed line and its label, which the panel's range always

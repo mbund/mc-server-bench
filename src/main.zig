@@ -139,7 +139,7 @@ fn usage() error{InvalidArguments} {
         \\  bench tile [--server=vanilla|steel]
         \\                                    copy the tile of a pregenerated tiled world out into its grid, unless it is already
         \\servers: vanilla lightning-rod pumpkin steel paper folia fabric-optimized
-        \\scenarios: idle wander spread explore build cows warp items item-loop
+        \\scenarios: idle wander spread explore build cows warp items item-loop join-burst
         \\options: --warmup=<s> --seconds=<s> --server-cpus=<list> --bot-cpus=<list>
         \\         --bot-threads=<n> --join-interval=<ms> --read-interval=<us> --out=<directory> --keep-worlds
         \\         --dump-frames=<path prefix> --encryption=on|off --warp-limit=<s> --repeat=<n>
@@ -346,6 +346,8 @@ pub const Result = struct {
     full_view_s: f64 = 0,
     /// From the first bot connecting to the last one in play.
     join_s: f64 = 0,
+    /// In a join burst, how long its players took from connecting all at once.
+    burst: Burst = .{},
     /// The median time from a bot entering play to it holding a full view.
     view_s: f64 = 0,
     /// From each new player's arrival where its scenario starts to it holding the view there,
@@ -407,6 +409,21 @@ pub const TrafficSummary = struct {
     play_decoded_kb_per_player: f64 = 0,
     /// Play packets by kind, the heaviest first.
     packets: []const PacketTraffic = &.{},
+};
+
+/// A join burst's timings, from the moment its players all connected: the slowest of them to be
+/// spawned, to get a first chunk, which the median player also has, and to hold its full view.
+/// Each the median of the step's bursts, as one burst alone is a sample of one.
+pub const Burst = struct {
+    spawn_max_s: f64 = 0,
+    first_chunk_median_s: f64 = 0,
+    first_chunk_max_s: f64 = 0,
+    view_max_s: f64 = 0,
+    /// The share of their own CPUs the bots kept busy in the busiest burst, from its start until
+    /// its players held their views.
+    bot_cpu: f64 = 0,
+    /// The bursts timed, short of every one where a burst failed.
+    bursts: usize = 0,
 };
 
 pub const BotSummary = struct {
@@ -545,6 +562,21 @@ const Run = struct {
         return self.swarm.total(.cows_seen) >= self.cows;
     }
 
+    fn observerViewed(self: *Run) bool {
+        const observer = &self.swarm.bots[0];
+        return observer.phase.load(.acquire) == .failed or observer.counters.get(.viewed_ns) != 0;
+    }
+
+    fn burstChunks(self: *Run) bool {
+        for (self.swarm.joining()) |*each| if (each.phase.load(.acquire) != .failed and each.counters.get(.first_chunk_ns) == 0) return false;
+        return true;
+    }
+
+    fn burstViews(self: *Run) bool {
+        for (self.swarm.joining()) |*each| if (each.phase.load(.acquire) != .failed and each.counters.get(.viewed_ns) == 0) return false;
+        return true;
+    }
+
     fn sawItems(self: *Run) bool {
         return self.swarm.total(.items_seen) >= self.items;
     }
@@ -588,7 +620,7 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
         .kind = kind,
         .root = root,
         .directory = directory,
-        .players = if (summoning) 1 else most,
+        .players = if (summoning) 1 else if (scenario_kind == .@"join-burst") most + 1 else most,
         // Room for the most cows or items, which Lightning Rod sizes its entities for.
         .cows = if (summoning) most else 0,
         .cpus = settings.server_cpus.?,
@@ -620,11 +652,23 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
     defer if (failed_frames) |fd| {
         _ = linux.close(fd);
     };
-    const swarm = try bot.Swarm.init(allocator, .{ .port = config.port, .kind = scenario_kind, .terrain = settings.terrain, .join_interval_ns = settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .dump = dump, .failed_frames = failed_frames }, if (summoning) 1 else most, settings.bot_threads.?);
+    // A join burst's players all join at once, a new set of them each burst, beside one player
+    // that stays.
+    const bursting = scenario_kind == .@"join-burst";
+    var every: usize = 1;
+    for (steps) |count| every += count * burst_repeats;
+    const swarm = try bot.Swarm.init(allocator, .{ .port = config.port, .kind = scenario_kind, .terrain = settings.terrain, .join_interval_ns = if (bursting) 0 else settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .dump = dump, .failed_frames = failed_frames }, if (summoning) 1 else if (bursting) every else most, settings.bot_threads.?);
     var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched, .memory_limit_mb = host.memory_mb * limits.memory_share };
     try swarm.start();
     var swarm_stopped = false;
     defer if (!swarm_stopped) swarm.stop();
+    if (bursting) {
+        // One player stays through every burst, which the window hears the server through, its
+        // game time and its pings, as every burst's players come and go. The bursts are the rest.
+        swarm.admit(1);
+        if (!try run.wait(120, Run.observerViewed)) return error.ObserverNeverJoined;
+        swarm.from = 1;
+    }
 
     var last: Result = base;
     for (steps, 0..) |count, index| {
@@ -638,7 +682,8 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
             broken.cows = cows;
             broken.items = item_count;
             broken.limit = switch (err) {
-                error.ServerExited => "the server exited",
+                // A server gone between samples is as gone as one whose exit was seen.
+                error.ServerExited, error.ProcessGone => "the server exited",
                 error.MemoryLimit => try std.fmt.allocPrint(allocator, "the server held {d:.1} GB of the machine's {d:.1}", .{ run.memory_over_mb / 1024, host.memory_mb / 1024 }),
                 else => @errorName(err),
             };
@@ -851,19 +896,23 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     result.cows = cows;
     result.items = item_count;
     var problems: std.ArrayList([]const u8) = .empty;
-    const newcomers = players - swarm.admitted;
+    // A join burst's players join in its measured window, the bursts themselves what it measures.
+    const bursting = scenario_kind == .@"join-burst";
+    const until = if (bursting) swarm.admitted else players;
+    const newcomers = until - swarm.admitted;
     const opening = swarm.admitted == 0;
     const admitted_at = now();
-    swarm.admit(players);
+    swarm.admit(until);
 
     run.phase = "join";
     run.moved = try allocator.alloc(bool, newcomers);
     @memset(run.moved, false);
-    run.move_from = players - newcomers;
+    run.move_from = until - newcomers;
     run.move_error = null;
     if (!try run.wait(newcomers * settings.join_interval_ms / 1000 + 120, Run.joinedAndMoved)) try problems.append(allocator, "not every bot joined in time");
     if (run.move_error) |err| return err;
     result.join_s = seconds(latest(swarm, .spawned_ns) -| admitted_at);
+    var chunkless: usize = 0;
     var cows_missing: u64 = 0;
     if (cows > run.cows) {
         // The step's new cows around the player, before warming up, and every cow sent to it.
@@ -915,7 +964,8 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     run.phase = "warmup";
     // The first step also waits out a server warming up after its start, as a JVM compiling its
     // hot code, so its first count costs what that count does rather than the start.
-    _ = try run.wait(settings.warmup_s + if (opening) first_warmup_s else 0, null);
+    // A join burst has nothing to warm up: its first step, of one player, takes the server's own.
+    _ = try run.wait(if (bursting) 0 else settings.warmup_s + if (opening) first_warmup_s else 0, null);
 
     run.phase = "measure";
     try run.sample();
@@ -933,7 +983,7 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     const first_latency = swarm.latency(.ping);
     const first_actions = swarm.latency(.action);
     run.last_query_ns = now();
-    _ = try run.wait(settings.measure_s, null);
+    if (bursting) chunkless = try joinBursts(allocator, run, settings, players, &problems, &result) else _ = try run.wait(settings.measure_s, null);
     try server.queryTicks();
     try run.sample();
     const window_end = now();
@@ -995,6 +1045,9 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     result.problems = problems.items;
 
     // The first limit the step broke, in order of how plainly it is the server's.
+    // A join burst stalls any server while it lasts, so its limit is the burst itself: every
+    // player connected and sent a first chunk in time. Its ticks and the staying player's actions
+    // are measured all the same.
     const failed = swarm.count(.failed);
     var viewless: usize = 0;
     for (swarm.joining()) |*each| viewless += @intFromBool(each.phase.load(.acquire) != .failed and !scenario_kind.heldView(&each.counters));
@@ -1004,10 +1057,12 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     const items_removed = if (item_count > 0) swarm.total(.entities_removed) else 0;
     const broken: []const u8 = if (failed != 0)
         try std.fmt.allocPrint(allocator, "{d} {s} disconnected", .{ failed, if (failed == 1) "player was" else "players were" })
-    else if (window.tps < limits.tps)
+    else if (!bursting and window.tps < limits.tps)
         try std.fmt.allocPrint(allocator, "{d:.1} TPS", .{window.tps})
-    else if (window.actions != 0 and window.action_p99_ms > limits.action_p99_ms)
+    else if (!bursting and window.actions != 0 and window.action_p99_ms > limits.action_p99_ms)
         try std.fmt.allocPrint(allocator, "action acknowledged p99 {d:.0} ms", .{window.action_p99_ms})
+    else if (chunkless != 0)
+        try std.fmt.allocPrint(allocator, "{d} {s} no first chunk within {d} s", .{ chunkless, if (chunkless == 1) "player got" else "players got", burst_limit_s })
     else if (cows_missing != 0)
         try std.fmt.allocPrint(allocator, "the player never got {d} cows", .{cows_missing})
     else if (items_missing != 0)
@@ -1025,13 +1080,16 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     // Bots too busy could have broken any of the others themselves, which leaves the step
     // inconclusive, but what else broke is kept with it, as it may still be the server's. Bots
     // that fall behind for good delay what they time without bound, seconds and more.
-    result.bot_bound = window.bot_cpu >= limits.bot_cpu;
+    // A join burst's bots are busiest in the burst itself, which the window, with the leaving
+    // between bursts, averages away.
+    const busy = @max(window.bot_cpu, result.burst.bot_cpu);
+    result.bot_bound = busy >= limits.bot_cpu;
     result.limit = if (!result.bot_bound)
         broken
     else if (broken.len == 0)
-        try std.fmt.allocPrint(allocator, "the bots were {d:.0}% busy, too busy to measure the server", .{window.bot_cpu * 100})
+        try std.fmt.allocPrint(allocator, "the bots were {d:.0}% busy, too busy to measure the server", .{busy * 100})
     else
-        try std.fmt.allocPrint(allocator, "the bots were {d:.0}% busy, too busy to measure the server, and {s}", .{ window.bot_cpu * 100, broken });
+        try std.fmt.allocPrint(allocator, "the bots were {d:.0}% busy, too busy to measure the server, and {s}", .{ busy * 100, broken });
     result.samples = run.samples.items[first..];
     return result;
 }
@@ -1085,13 +1143,14 @@ fn check(allocator: std.mem.Allocator, swarm: *bot.Swarm, kind: scenario.Kind, p
             try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} got {d} chunks, short of a full view by {d}, as at {d},{d} from its own", .{ each.label(), counters.get(.chunks), counters.get(.view_missing), @as(i8, @bitCast(@as(u8, @truncate(at >> 8)))), @as(i8, @bitCast(@as(u8, @truncate(at)))) }));
         }
         if (counters.get(.corrections) != 0) try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} was moved back {d} times", .{ each.label(), counters.get(.corrections) }));
-        if (counters.get(.keepalives) == 0) try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} got no keep alive", .{each.label()}));
+        // A burst's players are gone again long before the server would ask one.
+        if (kind != .@"join-burst" and counters.get(.keepalives) == 0) try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} got no keep alive", .{each.label()}));
         switch (kind) {
             .idle, .wander => if (counters.get(.players_seen) + 1 < players)
                 try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} saw {d} of {d} other players", .{ each.label(), counters.get(.players_seen), players - 1 })),
             .spread, .build => if (counters.get(.arrived_ns) == 0) try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} never reached its spot", .{each.label()})),
             // Measured when the cows were summoned, before warming up.
-            .explore, .cows, .warp, .items, .@"item-loop" => {},
+            .explore, .cows, .warp, .items, .@"item-loop", .@"join-burst" => {},
         }
         // Servers acknowledge every edit up to a sequence, often several at once, so the newest
         // acknowledged sequence must keep within a second of the newest edit sent.
@@ -1328,6 +1387,70 @@ fn medianGap(allocator: std.mem.Allocator, swarm: *bot.Swarm, from: bot.Counter,
     return seconds(gaps.items[gaps.items.len / 2]);
 }
 
+
+/// A join burst's step, in its measured window: `burst_repeats` times, the last players leave and
+/// `players` join all at once, each burst timed from the moment they connected, and the bots' own
+/// CPU over it. A burst some player of which failed, or got no first chunk, is the last. Returns
+/// how many players of the last burst got none.
+fn joinBursts(allocator: std.mem.Allocator, run: *Run, settings: Settings, players: usize, problems: *std.ArrayList([]const u8), result: *Result) !usize {
+    const swarm = run.swarm;
+    var spawn: [burst_repeats]f64 = undefined;
+    var chunk_median: [burst_repeats]f64 = undefined;
+    var chunk_max: [burst_repeats]f64 = undefined;
+    var view_max: [burst_repeats]f64 = undefined;
+    var bot_cpu: f64 = 0;
+    var chunkless: usize = 0;
+    var done: usize = 0;
+    while (done < burst_repeats) {
+        // The last players gone first, so every burst joins an empty server.
+        if (swarm.admitted > 0) {
+            run.phase = "leave";
+            swarm.release();
+            _ = try run.wait(burst_leave_s, null);
+        }
+        run.phase = "burst";
+        const bots_before = try process.sample(linux.getpid());
+        const started = now();
+        swarm.admit(swarm.admitted + players);
+        if (!try run.wait(burst_limit_s, Run.burstChunks)) try problems.append(allocator, try std.fmt.allocPrint(allocator, "not every player of a burst got a first chunk within {d} s", .{burst_limit_s}));
+        _ = try run.wait(settings.view_limit_s, Run.burstViews);
+        const bots_after = try process.sample(linux.getpid());
+        const burst = swarm.joining();
+        const chunk = gapStats(burst, .admitted_ns, .first_chunk_ns);
+        spawn[done] = gapStats(burst, .admitted_ns, .spawned_ns).maximum;
+        chunk_median[done] = chunk.median;
+        chunk_max[done] = chunk.maximum;
+        view_max[done] = gapStats(burst, .admitted_ns, .viewed_ns).maximum;
+        bot_cpu = @max(bot_cpu, seconds(bots_after.cpu_ns - bots_before.cpu_ns) / seconds(now() - started) / @as(f64, @floatFromInt(cpuCount(settings.bot_cpus.?))));
+        done += 1;
+        for (burst) |*each| chunkless += @intFromBool(each.phase.load(.acquire) != .failed and each.counters.get(.first_chunk_ns) == 0);
+        if (chunkless != 0 or swarm.count(.failed) != 0) break;
+    }
+    result.burst = .{
+        .spawn_max_s = median(spawn[0..done]),
+        .first_chunk_median_s = median(chunk_median[0..done]),
+        .first_chunk_max_s = median(chunk_max[0..done]),
+        .view_max_s = median(view_max[0..done]),
+        .bot_cpu = bot_cpu,
+        .bursts = done,
+    };
+    return chunkless;
+}
+
+/// The middle of a few values, the lower middle of an even count.
+fn median(values: []f64) f64 {
+    if (values.len == 0) return 0;
+    std.mem.sort(f64, values, {}, std.sort.asc(f64));
+    return values[(values.len - 1) / 2];
+}
+
+test "the median of bursts is the middle one, the lower of two" {
+    var three = [_]f64{ 3, 1, 2 };
+    try std.testing.expectEqual(@as(f64, 2), median(&three));
+    var two = [_]f64{ 4, 1 };
+    try std.testing.expectEqual(@as(f64, 1), median(&two));
+}
+
 /// The median and the slowest gap between two moments of each of these bots that has both.
 fn gapStats(group: []bot.Bot, from: bot.Counter, to: bot.Counter) struct { median: f64, maximum: f64 } {
     var gaps: [1024]u64 = undefined;
@@ -1413,6 +1536,14 @@ fn bots(allocator: std.mem.Allocator, io: std.Io, settings: Settings) !void {
 
 /// Seconds the first step of a run settles beyond the others.
 const first_warmup_s: u64 = 30;
+
+/// How long a join burst waits for the last step's players to be gone before the next join.
+const burst_leave_s: u64 = 5;
+/// Bursts a join burst's step takes, its timings the median of them.
+const burst_repeats = 3;
+/// How long a join burst gives every player for its first chunk, past which the burst is more than
+/// the server can take.
+const burst_limit_s: u64 = 60;
 
 /// Generates a world runs start from with the server given, and reports its size.
 fn pregen(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: Settings) !void {

@@ -752,11 +752,22 @@ fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !voi
     // Paper and Folia send each player at most 75 chunks a second and load at most 100, which,
     // like a client asking for few, would measure the limit rather than the server. -1 lifts
     // both, as the other servers stream as fast as the bots ask, which is as fast as they can.
+    // They also let 5 players a tick finish joining and hold the rest for later ticks, where the
+    // other servers take every one that came, so more than the bench ever brings at once may.
     try cwd.createDirPath(io, try std.fs.path.join(allocator, &.{ options.directory, "config" }));
     try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "config", "paper-global.yml" }), .data =
         \\chunk-loading-basic:
         \\  player-max-chunk-load-rate: -1.0
         \\  player-max-chunk-send-rate: -1.0
+        \\misc:
+        \\  max-joins-per-tick: 4096
+        \\
+    });
+    // Bukkit refuses a connection from an address that connected less than 4 seconds before,
+    // which every bot's, the same, would be; vanilla refuses none.
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "bukkit.yml" }), .data =
+        \\settings:
+        \\  connection-throttle: -1
         \\
     });
 }

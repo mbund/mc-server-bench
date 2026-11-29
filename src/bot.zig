@@ -276,6 +276,8 @@ pub const Counter = enum {
     joined_ns,
     spawned_ns,
     /// When the bot had its first chunk.
+    /// When the bench let the bot join, from which its own join is timed.
+    admitted_ns,
     first_chunk_ns,
     /// When the bot had the chunks of a full view around its spawn.
     viewed_ns,
@@ -366,7 +368,9 @@ pub fn playPacketName(id: usize) []const u8 {
     return "unknown";
 }
 
-pub const Phase = enum(u8) { waiting, login, configuration, play, failed };
+/// Where a bot is: waiting to join, joining, playing, or gone, as it failed or the bench had it
+/// leave.
+pub const Phase = enum(u8) { waiting, login, configuration, play, failed, left };
 
 pub const Bot = struct {
     index: u32,
@@ -374,6 +378,8 @@ pub const Bot = struct {
     name_len: u8 = 0,
     fd: linux.fd_t = -1,
     phase: std.atomic.Value(Phase) = .init(.waiting),
+    /// Set by the bench for the bot to leave, which its worker does by closing its connection.
+    leave: std.atomic.Value(bool) = .init(false),
     compressed: bool = false,
     threshold: usize = 0,
     /// The AES-CFB8 streams once the bot answered the server's encryption request, as every
@@ -526,7 +532,8 @@ pub const Bot = struct {
     }
 
     fn fail(self: *Bot, err: anyerror, reason: []const u8) void {
-        if (self.phase.load(.monotonic) == .failed) return;
+        // A bot that left is done with: what completes after it closed is not a failure.
+        if (self.phase.load(.monotonic) == .failed or self.phase.load(.monotonic) == .left) return;
         self.failure = err;
         const moment = now();
         const state = std.fmt.bufPrint(&self.state, "{s}, spawned {}, placed {}, read {d} ms and sent {d} ms before, {d} keep alives, receiving {}, awaiting overflow {}, holding {d} B, queued {d} B", .{
@@ -680,7 +687,7 @@ pub const Bot = struct {
                 self.saveFailure(worker, err, buffer, start, end);
                 return err;
             };
-            if (self.phase.load(.monotonic) == .failed) return;
+            if (self.phase.load(.monotonic) == .failed or self.phase.load(.monotonic) == .left) return;
             start = end;
             // What arrived after the encryption request is encrypted, none of it decrypted yet.
             if (self.encryption_pending) {
@@ -858,7 +865,7 @@ pub const Bot = struct {
             .login => try self.loginPacket(worker, id, &reader),
             .configuration => try self.configurationPacket(id, &reader),
             .play => try self.playPacket(worker, id, &reader, raw.len),
-            .waiting, .failed => unreachable,
+            .waiting, .failed, .left => unreachable,
         }
     }
 
@@ -1417,6 +1424,14 @@ const Worker = struct {
                 // A worker that fell behind reads from now on rather than bursting the reads it missed.
                 if (self.next_read <= moment) self.next_read = moment + swarm.config.read_interval_ns;
             }
+            // Bots the bench let go close their connections, as a client leaving does.
+            for (swarm.bots[self.first..self.last]) |*bot| {
+                if (!bot.leave.load(.acquire)) continue;
+                const phase = bot.phase.load(.monotonic);
+                if (phase == .left or phase == .failed) continue;
+                bot.close();
+                bot.phase.store(.left, .release);
+            }
             var next_join: u64 = std.math.maxInt(u64);
             for (swarm.bots[self.first..self.last], self.first..) |*bot, index| {
                 if (bot.phase.load(.monotonic) != .waiting or bot.fd >= 0) continue;
@@ -1556,6 +1571,8 @@ pub const Swarm = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     /// Bots allowed to join, the first ones by index.
     admitted: usize = 0,
+    /// The first of the bots still meant to play: those before it were let go.
+    from: usize = 0,
     /// The ground wandering bots walk on, which they share.
     ground: ?*Ground = null,
 
@@ -1620,13 +1637,23 @@ pub const Swarm = struct {
     pub fn admit(self: *Swarm, players: usize) void {
         assert(players >= self.admitted and players <= self.bots.len);
         const moment = now();
-        for (self.bots[self.admitted..players], 0..) |*each, order| each.due_ns.store(moment + order * self.config.join_interval_ns, .release);
+        for (self.bots[self.admitted..players], 0..) |*each, order| {
+            const due = moment + order * self.config.join_interval_ns;
+            each.counters.set(.admitted_ns, due);
+            each.due_ns.store(due, .release);
+        }
         self.admitted = players;
     }
 
-    /// The admitted bots.
+    /// Has every bot admitted so far leave, so the next admitted play on their own.
+    pub fn release(self: *Swarm) void {
+        for (self.bots[self.from..self.admitted]) |*each| each.leave.store(true, .release);
+        self.from = self.admitted;
+    }
+
+    /// The admitted bots still meant to play.
     pub fn joining(self: *Swarm) []Bot {
-        return self.bots[0..self.admitted];
+        return self.bots[self.from..self.admitted];
     }
 
     /// Every bot's round trips of one kind added up.
