@@ -452,6 +452,28 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
         });
     };
     try writer.writeByte('\n');
+    // A join burst's own timings, from the moment its players all connected, each the median of
+    // the step's bursts.
+    if (kind == .@"join-burst") {
+        try writer.writeAll(
+            \\| Server | First chunk p50 s | First chunk p95 s | First chunk p100 s | Full view p50 s | Full view p95 s | Full view p100 s |
+            \\|---|---:|---:|---:|---:|---:|---:|
+            \\
+        );
+        for (std.enums.values(server_module.Kind)) |server| for (repeated) |repeat| {
+            const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
+            try writer.print("| {s} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d:.2} |\n", .{
+                try rowName(allocator, server, repeat, repeated.len > 1),
+                number(run, &.{ "burst", "first_chunk", "p50_s" }),
+                number(run, &.{ "burst", "first_chunk", "p95_s" }),
+                number(run, &.{ "burst", "first_chunk", "p100_s" }),
+                number(run, &.{ "burst", "view", "p50_s" }),
+                number(run, &.{ "burst", "view", "p95_s" }),
+                number(run, &.{ "burst", "view", "p100_s" }),
+            });
+        };
+        try writer.writeByte('\n');
+    }
     if (problems == 0) return;
     // Each server's problems folded away under their count, as a run with many bots can list
     // one for each.

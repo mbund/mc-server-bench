@@ -412,19 +412,25 @@ pub const TrafficSummary = struct {
     packets: []const PacketTraffic = &.{},
 };
 
-/// A join burst's timings, from the moment its players all connected: the slowest of them to be
-/// spawned, to get a first chunk, which the median player also has, and to hold its full view.
-/// Each the median of the step's bursts, as one burst alone is a sample of one.
+/// A join burst's timings, from the moment its players all connected: how long its players took
+/// to get a first chunk and to hold their full view, at p50, p95 and p100, and the p100 of being
+/// spawned. Each the median of the step's bursts, as one burst alone is a sample of one.
 pub const Burst = struct {
-    spawn_max_s: f64 = 0,
-    first_chunk_median_s: f64 = 0,
-    first_chunk_max_s: f64 = 0,
-    view_max_s: f64 = 0,
+    first_chunk: Spread = .{},
+    view: Spread = .{},
+    spawn_p100_s: f64 = 0,
     /// The share of their own CPUs the bots kept busy in the busiest burst, from its start until
     /// its players held their views.
     bot_cpu: f64 = 0,
     /// The bursts timed, short of every one where a burst failed.
     bursts: usize = 0,
+};
+
+/// Percentiles of how long a burst's players took, in seconds.
+pub const Spread = struct {
+    p50_s: f64 = 0,
+    p95_s: f64 = 0,
+    p100_s: f64 = 0,
 };
 
 pub const BotSummary = struct {
@@ -1396,10 +1402,8 @@ fn medianGap(allocator: std.mem.Allocator, swarm: *bot.Swarm, from: bot.Counter,
 /// how many players of the last burst got none.
 fn joinBursts(allocator: std.mem.Allocator, run: *Run, settings: Settings, players: usize, problems: *std.ArrayList([]const u8), result: *Result) !usize {
     const swarm = run.swarm;
-    var spawn: [burst_repeats]f64 = undefined;
-    var chunk_median: [burst_repeats]f64 = undefined;
-    var chunk_max: [burst_repeats]f64 = undefined;
-    var view_max: [burst_repeats]f64 = undefined;
+    // Each burst's spawn p100, then first chunk and full view at p50, p95 and p100.
+    var timings: [7][burst_repeats]f64 = undefined;
     var bot_cpu: f64 = 0;
     var chunkless: usize = 0;
     var done: usize = 0;
@@ -1418,25 +1422,45 @@ fn joinBursts(allocator: std.mem.Allocator, run: *Run, settings: Settings, playe
         _ = try run.wait(settings.view_limit_s, Run.burstViews);
         const bots_after = try process.sample(linux.getpid());
         const burst = swarm.joining();
-        const chunk = gapStats(burst, .admitted_ns, .first_chunk_ns);
-        spawn[done] = gapStats(burst, .admitted_ns, .spawned_ns).maximum;
-        chunk_median[done] = chunk.median;
-        chunk_max[done] = chunk.maximum;
-        view_max[done] = gapStats(burst, .admitted_ns, .viewed_ns).maximum;
+        const chunk = percentiles(burst, .admitted_ns, .first_chunk_ns);
+        const view = percentiles(burst, .admitted_ns, .viewed_ns);
+        for ([_]f64{ percentiles(burst, .admitted_ns, .spawned_ns).p100_s, chunk.p50_s, chunk.p95_s, chunk.p100_s, view.p50_s, view.p95_s, view.p100_s }, 0..) |value, at| timings[at][done] = value;
         bot_cpu = @max(bot_cpu, seconds(bots_after.cpu_ns - bots_before.cpu_ns) / seconds(now() - started) / @as(f64, @floatFromInt(cpuCount(settings.bot_cpus.?))));
         done += 1;
         for (burst) |*each| chunkless += @intFromBool(each.phase.load(.acquire) != .failed and each.counters.get(.first_chunk_ns) == 0);
         if (chunkless != 0 or swarm.count(.failed) != 0) break;
     }
     result.burst = .{
-        .spawn_max_s = median(spawn[0..done]),
-        .first_chunk_median_s = median(chunk_median[0..done]),
-        .first_chunk_max_s = median(chunk_max[0..done]),
-        .view_max_s = median(view_max[0..done]),
+        .spawn_p100_s = median(timings[0][0..done]),
+        .first_chunk = .{ .p50_s = median(timings[1][0..done]), .p95_s = median(timings[2][0..done]), .p100_s = median(timings[3][0..done]) },
+        .view = .{ .p50_s = median(timings[4][0..done]), .p95_s = median(timings[5][0..done]), .p100_s = median(timings[6][0..done]) },
         .bot_cpu = bot_cpu,
         .bursts = done,
     };
     return chunkless;
+}
+
+/// p50, p95 and p100 of the gap between two moments of each of these bots that has both: the
+/// value a share of them took no longer than, of the gaps in order.
+fn percentiles(group: []bot.Bot, from: bot.Counter, to: bot.Counter) Spread {
+    var gaps: [4096]u64 = undefined;
+    var count: usize = 0;
+    for (group) |*each| {
+        const start = each.counters.get(from);
+        const end = each.counters.get(to);
+        if (start == 0 or end < start or count == gaps.len) continue;
+        gaps[count] = end - start;
+        count += 1;
+    }
+    if (count == 0) return .{};
+    std.mem.sort(u64, gaps[0..count], {}, std.sort.asc(u64));
+    const at = struct {
+        fn share(sorted: []const u64, p: f64) f64 {
+            const index: usize = @intFromFloat(@ceil(p * @as(f64, @floatFromInt(sorted.len))));
+            return seconds(sorted[@max(index, 1) - 1]);
+        }
+    }.share;
+    return .{ .p50_s = at(gaps[0..count], 0.50), .p95_s = at(gaps[0..count], 0.95), .p100_s = at(gaps[0..count], 1.0) };
 }
 
 /// The middle of a few values, the lower middle of an even count.
@@ -1446,6 +1470,21 @@ fn median(values: []f64) f64 {
     return values[(values.len - 1) / 2];
 }
 
+
+test "percentiles of a burst are the gaps a share of its players took no longer than" {
+    var input: [16]u8 = undefined;
+    var output: [16]u8 = undefined;
+    var group: [20]bot.Bot = undefined;
+    for (&group, 0..) |*each, index| {
+        each.* = .{ .index = @intCast(index), .input = &input, .output = &output, .random = .init(0) };
+        each.counters.set(.admitted_ns, 1000);
+        each.counters.set(.viewed_ns, 1000 + (index + 1) * std.time.ns_per_ms);
+    }
+    const spread = percentiles(&group, .admitted_ns, .viewed_ns);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.010), spread.p50_s, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.019), spread.p95_s, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.020), spread.p100_s, 1e-9);
+}
 test "the median of bursts is the middle one, the lower of two" {
     var three = [_]f64{ 3, 1, 2 };
     try std.testing.expectEqual(@as(f64, 2), median(&three));
