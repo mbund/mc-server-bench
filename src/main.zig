@@ -1298,6 +1298,7 @@ test {
     _ = @import("session_server.zig");
     _ = @import("items.zig");
     _ = @import("charts.zig");
+    _ = @import("report.zig");
 }
 
 test "thread times cover the threads of a process" {

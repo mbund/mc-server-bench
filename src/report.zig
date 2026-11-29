@@ -109,7 +109,7 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         for (counts.items) |players| try table(allocator, writer, runs.items, terrain, kind, players);
     };
     const path = try std.fs.path.join(allocator, &.{ directory, "report.md" });
-    try cwd.writeFile(io, .{ .sub_path = path, .data = output.written() });
+    try cwd.writeFile(io, .{ .sub_path = path, .data = try withContents(allocator, output.written()) });
     std.log.info("wrote {s}", .{path});
 }
 
@@ -535,4 +535,83 @@ fn terrainName(terrain: server_module.Terrain) []const u8 {
         .wide => "Wide flat",
         .tiled => "Tiled real",
     };
+}
+
+/// The report with a list of its sections before the first, each a link to its heading.
+fn withContents(allocator: std.mem.Allocator, markdown: []const u8) ![]const u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    const writer = &output.writer;
+    const first = if (std.mem.startsWith(u8, markdown, "## ")) 0 else (std.mem.indexOf(u8, markdown, "\n## ") orelse return markdown) + 1;
+    try writer.writeAll(markdown[0..first]);
+    try writer.writeAll("## Contents\n\n");
+    var seen: std.StringHashMapUnmanaged(u32) = .empty;
+    // The list's own heading takes its anchor first, as GitHub numbers repeats in order.
+    try seen.put(allocator, "contents", 1);
+    var lines = std.mem.splitScalar(u8, markdown[first..], '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "## ")) continue;
+        const title = std.mem.trim(u8, line[3..], " ");
+        const base = try anchor(allocator, title);
+        const entry = try seen.getOrPut(allocator, base);
+        const id = if (entry.found_existing) try std.fmt.allocPrint(allocator, "{s}-{d}", .{ base, entry.value_ptr.* }) else base;
+        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+        try writer.print("- [{s}](#{s})\n", .{ title, id });
+    }
+    try writer.writeAll("\n");
+    try writer.writeAll(markdown[first..]);
+    return output.written();
+}
+
+/// A heading's anchor as GitHub makes it: lowercased, letters, digits, spaces, hyphens and
+/// underscores kept, other punctuation dropped, and spaces turned to hyphens.
+fn anchor(allocator: std.mem.Allocator, title: []const u8) ![]const u8 {
+    var result: std.ArrayList(u8) = .empty;
+    for (title) |byte| {
+        if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_') {
+            try result.append(allocator, std.ascii.toLower(byte));
+        } else if (byte == ' ') {
+            try result.append(allocator, '-');
+        } else if (byte >= 0x80) try result.append(allocator, byte);
+    }
+    return result.items;
+}
+
+test "the contents link every section, before the first, as GitHub anchors them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const report = try withContents(arena.allocator(),
+        \\# Title
+        \\
+        \\Intro.
+        \\
+        \\## Servers
+        \\
+        \\## Startup, loading and world size
+        \\
+        \\## Real terrain, item-loop
+        \\
+        \\## Servers
+        \\
+    );
+    try std.testing.expectEqualStrings(
+        \\# Title
+        \\
+        \\Intro.
+        \\
+        \\## Contents
+        \\
+        \\- [Servers](#servers)
+        \\- [Startup, loading and world size](#startup-loading-and-world-size)
+        \\- [Real terrain, item-loop](#real-terrain-item-loop)
+        \\- [Servers](#servers-1)
+        \\
+        \\## Servers
+        \\
+        \\## Startup, loading and world size
+        \\
+        \\## Real terrain, item-loop
+        \\
+        \\## Servers
+        \\
+    , report);
 }
