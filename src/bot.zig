@@ -10,7 +10,7 @@ const scenario = @import("scenario.zig");
 const offlineUuid = @import("session_server.zig").offlineUuid;
 const farm = @import("farm.zig");
 
-const Version = protocols.version("26.2");
+pub const Version = protocols.version("26.2");
 const Protocol = Version.Protocol;
 pub const protocol_number = Version.protocol_number;
 

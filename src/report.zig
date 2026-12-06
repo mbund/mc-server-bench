@@ -383,8 +383,10 @@ fn heldTable(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const
             var tried: f64 = 0;
             var ended: []const u8 = "";
             var bot_bound = false;
+            var filled = false;
             for (runs) |run| {
                 if (!matches(run, terrain, kind) or !std.mem.eql(u8, text(run, &.{"server"}), @tagName(server)) or repeatOf(run) != repeat) continue;
+                if (lookup(run, &.{"filled"})) |value| filled = filled or (value == .bool and value.bool);
                 const count = number(run, &.{kind.counted()});
                 tried = @max(tried, count);
                 const limit = text(run, &.{"limit"});
@@ -404,7 +406,7 @@ fn heldTable(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const
                 try ended_cell.print(allocator, "inconclusive: {s}", .{ended});
             } else {
                 if (held == 0) try held_cell.appendSlice(allocator, "none") else try held_cell.print(allocator, "{d:.0}", .{held});
-                try ended_cell.appendSlice(allocator, if (ended.len == 0) "kept up with every step" else ended);
+                try ended_cell.appendSlice(allocator, if (ended.len != 0) ended else if (filled) "no limit: the scenario has room for no more" else "kept up with every step");
             }
         }
         if (held_cell.items.len == 0) continue;

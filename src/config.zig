@@ -74,6 +74,9 @@ pub const java_heap_share = 0.75;
 /// blocks Paper sends animals out to by default, short of vanilla's.
 pub const cow_spacing = 0.9;
 
+/// The most cows the field holds with every one within those 96 blocks: 75 rings round the player.
+pub const cow_maximum = 151 * 151 - 1;
+
 /// Where cow `index` stands: on a square spiral out from the spot of the player, leaving that spot
 /// free, so any number of cows is a square field around the player and every step of a ramp adds
 /// the next ones around the last. Every server gets the same field.
@@ -119,17 +122,24 @@ test "cows fill a square spiral around the player, every place once" {
     defer seen.deinit(std.testing.allocator);
     try seen.put(std.testing.allocator, .{ 0, 0 }, {});
     // The first ring of 8, then the next of 16, close the squares around the player.
-    for (0..8192) |index| {
+    for (0..cow_maximum) |index| {
         const cell = spiral(@as(i64, @intCast(index)) + 2);
         try std.testing.expect(!seen.contains(cell));
         try seen.put(std.testing.allocator, cell, {});
         if (index == 7) for (0..3) |x| for (0..3) |z| try std.testing.expect(seen.contains(.{ @as(i64, @intCast(x)) - 1, @as(i64, @intCast(z)) - 1 }));
     }
     // Every cow of the largest field within 96 blocks of the player.
-    for (0..8192) |index| {
+    for (0..cow_maximum) |index| {
         const at = cowPosition(index, .{ 8.3, 65, -3.7 });
         const dx = at[0] - 8.3;
         const dz = at[2] + 3.7;
         try std.testing.expect(dx * dx + dz * dz <= 96 * 96);
     }
+}
+
+test "the wide world reaches past the view of every player it has room for" {
+    const terrain: @import("server.zig").Terrain = .wide;
+    const spacing: f64 = 2 * (view_distance + 1) * 16;
+    const out = spacing / @sqrt(std.math.pi) * @sqrt(@as(f64, @floatFromInt(terrain.spreadRoom()))) + (view_distance + 1) * 16;
+    try std.testing.expect(out < @as(f64, @floatFromInt(terrain.radius() * 16)));
 }

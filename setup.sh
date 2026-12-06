@@ -62,7 +62,7 @@ fi
 
 # The worlds runs start from, pregenerated once so no run generates terrain: real terrain from the
 # seed and flat terrain, each a square of radius 64 chunks, and wide flat terrain far enough out
-# for the views of 256 players spread apart. Vanilla generates them for every server reading
+# for the views of 1024 players spread apart. Vanilla generates them for every server reading
 # vanilla worlds, Lightning Rod imports them, and SteelMC generates the same chunks itself, below.
 # Each world is a target of its own for each that makes it, so CI makes every one in a job of its
 # own and runs on a world wait only for that world: `terrain-real`, `terrain-flat` and

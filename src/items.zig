@@ -4,14 +4,28 @@
 const std = @import("std");
 const config = @import("config.zig");
 
-/// What lies on the ground, in a pattern of three by three, so no item is within a block of
-/// another of its kind: vanilla merges a lying item into one of its kind within half a block of
-/// its own reach, and checks every item for one to merge into all the same.
-pub const ground_kinds = [9][]const u8{
-    "minecraft:cobblestone", "minecraft:dirt",        "minecraft:oak_log",
-    "minecraft:sand",        "minecraft:gravel",      "minecraft:stone",
-    "minecraft:oak_planks",  "minecraft:wheat_seeds", "minecraft:bone",
+/// What lies on the ground, in a pattern of three by three for each layer, so no item is within a
+/// block of another of its kind: vanilla merges a lying item into one of its kind within half a
+/// block of its own reach, and checks every item for one to merge into all the same.
+pub const ground_kinds = [layers * 9][]const u8{
+    "minecraft:cobblestone",       "minecraft:dirt",           "minecraft:oak_log",
+    "minecraft:sand",              "minecraft:gravel",         "minecraft:stone",
+    "minecraft:oak_planks",        "minecraft:wheat_seeds",    "minecraft:bone",
+    "minecraft:cobbled_deepslate", "minecraft:andesite",       "minecraft:diorite",
+    "minecraft:granite",           "minecraft:clay_ball",      "minecraft:stick",
+    "minecraft:coal",              "minecraft:string",         "minecraft:feather",
+    "minecraft:flint",             "minecraft:leather",        "minecraft:sugar",
+    "minecraft:paper",             "minecraft:book",           "minecraft:brick",
+    "minecraft:netherrack",        "minecraft:glowstone_dust", "minecraft:gunpowder",
+    "minecraft:iron_ingot",        "minecraft:gold_ingot",     "minecraft:redstone",
+    "minecraft:wheat",             "minecraft:bread",          "minecraft:apple",
+    "minecraft:obsidian",          "minecraft:cactus",         "minecraft:pumpkin",
 };
+
+/// Items past the first layer lie between its, half a spacing over, in layers of kinds of their
+/// own, as far apart from their own kind as the first's.
+const layers = 4;
+const layer_offsets = [layers][2]f64{ .{ 0, 0 }, .{ 0.5, 0.5 }, .{ 0.5, 0 }, .{ 0, 0.5 } };
 
 /// Blocks between neighbouring items on the ground, three to a block each way.
 const ground_spacing = 1.0 / 3.0;
@@ -20,28 +34,48 @@ const ground_spacing = 1.0 / 3.0;
 /// a player reaches past itself to pick up an item.
 const ground_first = 82;
 
-/// The most items the ground holds: every one within 31 blocks of the player each way, inside the
-/// 32 blocks Paper and Folia send items out to, short of vanilla's 96.
-pub const ground_maximum = 187 * 187 - (ground_first - 1);
+/// Places a layer past the first leaves free: six rings, as its items lie half a spacing nearer.
+const layer_first = 122;
+
+/// The places of a layer: every one within 31 blocks of the player each way, and half a spacing
+/// past it in the layers between, inside the 32 blocks Paper and Folia send items out to, short of
+/// vanilla's 96.
+const ground_places = 187 * 187;
+const ground_layer = ground_places - (ground_first - 1);
+const between_layer = ground_places - (layer_first - 1);
+
+/// The most items the ground holds.
+pub const ground_maximum = ground_layer + (layers - 1) * between_layer;
+
+/// Which layer item `index` lies in, and its place on that layer's spiral.
+fn groundPlace(index: usize) struct { layer: usize, place: i64 } {
+    if (index < ground_layer) return .{ .layer = 0, .place = @as(i64, @intCast(index)) + ground_first };
+    const past = index - ground_layer;
+    return .{ .layer = 1 + past / between_layer, .place = @as(i64, @intCast(past % between_layer)) + layer_first };
+}
 
 /// Lying items live 32 minutes, longer than any run, rather than vanilla's 5: an age of -32768
 /// would never despawn, but vanilla merges only items that would.
 pub const ground_age = -32767;
 
 /// Where item `index` on the ground lies: on a square spiral out from the player, a third of a
-/// block apart, so every step of a ramp adds the next ones around the last.
+/// block apart, so every step of a ramp adds the next ones around the last, and once the first
+/// layer is full between those.
 pub fn groundPosition(index: usize, centre: [3]f64) [3]f64 {
-    const cell = config.spiral(@as(i64, @intCast(index)) + ground_first);
+    const at = groundPlace(index);
+    const cell = config.spiral(at.place);
+    const offset = layer_offsets[at.layer];
     return .{
-        @floor(centre[0]) + 0.5 + @as(f64, @floatFromInt(cell[0])) * ground_spacing,
+        @floor(centre[0]) + 0.5 + (@as(f64, @floatFromInt(cell[0])) + offset[0]) * ground_spacing,
         centre[1],
-        @floor(centre[2]) + 0.5 + @as(f64, @floatFromInt(cell[1])) * ground_spacing,
+        @floor(centre[2]) + 0.5 + (@as(f64, @floatFromInt(cell[1])) + offset[1]) * ground_spacing,
     };
 }
 
 pub fn groundKind(index: usize) []const u8 {
-    const cell = config.spiral(@as(i64, @intCast(index)) + ground_first);
-    return ground_kinds[@intCast(@mod(cell[0], 3) * 3 + @mod(cell[1], 3))];
+    const at = groundPlace(index);
+    const cell = config.spiral(at.place);
+    return ground_kinds[at.layer * 9 + @as(usize, @intCast(@mod(cell[0], 3) * 3 + @mod(cell[1], 3)))];
 }
 
 /// What flows round the loop. None is ever picked up, which also keeps the items apart however
@@ -149,25 +183,33 @@ test "items on the ground keep apart from their kind and within Paper's reach" {
         const at = groundPosition(index, centre);
         const dx = at[0] - (@floor(centre[0]) + 0.5);
         const dz = at[2] - (@floor(centre[2]) + 0.5);
-        try std.testing.expect(@abs(dx) <= 31.01 and @abs(dz) <= 31.01);
+        try std.testing.expect(@abs(dx) <= 31.18 and @abs(dz) <= 31.18);
         // Out of reach of the player's pickup.
         try std.testing.expect(@max(@abs(dx), @abs(dz)) > 1.6);
-        const cell: [2]i64 = .{ @intFromFloat(@round(dx * 3)), @intFromFloat(@round(dz * 3)) };
+        const cell: [2]i64 = .{ @intFromFloat(@round(dx * 6)), @intFromFloat(@round(dz * 6)) };
         try std.testing.expect(!seen.contains(cell));
         try seen.put(std.testing.allocator, cell, groundKind(index));
     }
     // Every neighbour within a block of an item is of another kind.
     var iterator = seen.iterator();
     while (iterator.next()) |entry| {
-        var x: i64 = -2;
-        while (x <= 2) : (x += 1) {
-            var z: i64 = -2;
-            while (z <= 2) : (z += 1) {
+        var x: i64 = -5;
+        while (x <= 5) : (x += 1) {
+            var z: i64 = -5;
+            while (z <= 5) : (z += 1) {
                 if (x == 0 and z == 0) continue;
                 const other = seen.get(.{ entry.key_ptr[0] + x, entry.key_ptr[1] + z }) orelse continue;
                 try std.testing.expect(!std.mem.eql(u8, other, entry.value_ptr.*));
             }
         }
+    }
+}
+
+test "every kind of item on the ground is one of its own, and one the game has" {
+    const Registry = @import("bot.zig").Version.Registry;
+    for (ground_kinds, 0..) |kind, index| {
+        try std.testing.expect(Registry.itemId(kind) != null);
+        for (ground_kinds[0..index]) |other| try std.testing.expect(!std.mem.eql(u8, kind, other));
     }
 }
 

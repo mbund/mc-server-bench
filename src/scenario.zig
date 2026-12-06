@@ -67,6 +67,20 @@ pub const Kind = enum {
         return kind == .cows or kind == .items or kind == .@"item-loop";
     }
 
+    /// The most a scenario has room for on a terrain, where a ramp that keeps up ends. Players near
+    /// spawn stay in sight of each other up to 2048, spread over a square whose corners are 128
+    /// blocks apart, and the spread and field scenarios end where their worlds do.
+    pub fn room(kind: Kind, terrain: @import("server.zig").Terrain) usize {
+        return switch (kind) {
+            .spread => terrain.spreadRoom(),
+            .cows => config.cow_maximum,
+            .items => @import("items.zig").ground_maximum,
+            .@"item-loop" => 131072,
+            .warp => 0,
+            .idle, .wander, .explore, .build, .@"join-burst" => 2048,
+        };
+    }
+
     /// Whether bots must reach a place before measuring starts.
     /// Whether the server moves each player to where the scenario starts as it joins.
     pub fn moves(kind: Kind) bool {
@@ -92,7 +106,7 @@ pub const Kind = enum {
             .build => "Everyone places or breaks a block every tick at a spot of their own near spawn.",
             .cows => "One player stands at spawn while cows are summoned touching on a square spiral around them, more each step, all in view and ticking.",
             .warp => "122,880 ticks back to back with no one online, like `/tick sprint`, over a sugar cane farm with 128 cows. A player then joins to check every cane grew.",
-            .items => "One player stands at spawn while items are summoned lying on the ground around them, a third of a block apart in nine kinds, none within a block of another of its kind, more each step, all within 31 blocks of them, as far as Paper sends items.",
+            .items => "One player stands at spawn while items are summoned lying on the ground around them, a third of a block apart in nine kinds, none within a block of another of its kind, more each step, all within 32 blocks of them, as far as Paper sends items. Past 34,888 they lie between those already there, in kinds of their own.",
             .@"join-burst" => "Three times a step, the last players leave and as many players as the step counts join all at once, with no gap between them, then stand where they spawned. It times how long the last of them takes to be spawned, to get its first chunk and to hold its full view, the median of the three bursts, and measures the server while they join.",
             .@"item-loop" => "One player stands at spawn beside a loop of water a block wide round a square of 10 by 10, all at one height over blue ice, in glass, that carries the items summoned in it round and round: four stretches of flowing water, each from a sign the items slide through on the ice, more items each step.",
         };

@@ -84,8 +84,8 @@ pub const Terrain = enum {
     flat,
     /// Vanilla's terrain from the bench's seed.
     real,
-    /// Stone and grass far enough out for the views of 256 players spread apart, which reach about
-    /// 2750 blocks out.
+    /// Stone and grass far enough out for the views of 1024 players spread apart, which reach about
+    /// 5350 blocks out.
     wide,
     /// Vanilla's terrain from the bench's seed, structures and all, a tile of 32 by 32 chunks copied
     /// into a grid of 23 by 23 copies, so 512 players spread apart each stream real terrain of
@@ -97,8 +97,17 @@ pub const Terrain = enum {
     pub fn radius(terrain: Terrain) i32 {
         return switch (terrain) {
             .flat, .real => 64,
-            .wide => 176,
+            .wide => 336,
             .tiled => @import("tile.zig").tile_chunks / 2,
+        };
+    }
+
+    /// The most players spread apart the terrain has room for.
+    pub fn spreadRoom(terrain: Terrain) usize {
+        return switch (terrain) {
+            .tiled => 512,
+            .wide => 1024,
+            .flat, .real => 1,
         };
     }
 

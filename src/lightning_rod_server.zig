@@ -208,7 +208,7 @@ const Teleports = struct {
     ticks: u64 = 0,
     /// Lines already carried out.
     done: usize = 0,
-    buffer: [64 * 1024]u8 = undefined,
+    buffer: [256 * 1024]u8 = undefined,
 
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Teleports {
         const self = try allocator.create(Teleports);

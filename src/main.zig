@@ -22,6 +22,9 @@ pub const Settings = struct {
     terrain: server_module.Terrain = .flat,
     /// The players of each step of the run, which goes on to the next while the server keeps up.
     players: []const usize = &.{1},
+    /// Whether the counts go on past the last one until the server breaks a limit, or until there
+    /// is no more room in the scenario.
+    open: bool = false,
     /// Cows the cows scenario summons around its player.
     /// The cows of each step of a cows run, around its one player.
     cows: []const usize = &.{},
@@ -104,7 +107,9 @@ pub fn main(init: std.process.Init) !void {
     if (kind != .warp) {
         if (steps.len == 0 or steps[0] == 0) return usage();
         for (steps[1..], steps[0 .. steps.len - 1]) |after, before| if (after <= before) return usage();
+        if (settings.open and steps[steps.len - 1] > kind.room(settings.terrain)) return usage();
     }
+    if (std.mem.eql(u8, verb, "run")) raiseFiles();
     // Before pinning, while every CPU still counts.
     var host = try hostInfo(allocator, init.io);
     host.cores = split.cores;
@@ -122,12 +127,21 @@ pub fn main(init: std.process.Init) !void {
     try measure(allocator, init.io, root, settings, server, kind, steps, results_path, host);
 }
 
+/// Lets the bots hold a socket each, and the server it starts as many, as a ramp goes past the
+/// 1024 files a shell may allow by default.
+fn raiseFiles() void {
+    var limit = std.posix.getrlimit(.NOFILE) catch return;
+    limit.cur = limit.max;
+    std.posix.setrlimit(.NOFILE, limit) catch {};
+}
+
 fn usage() error{InvalidArguments} {
     std.log.err(
         \\usage:
         \\  bench run --server=<name> --scenario=<name> [--terrain=flat|real|wide] [--players=<count>,...] [--cows=<count>,...] [--items=<count>,...] [options]
         \\                                    measure one server in one scenario, a step for each count of players, or of cows or items
-        \\                                    around one player, while it keeps up, adding a result for each to <out>/results.jsonl
+        \\                                    around one player, while it keeps up, adding a result for each to <out>/results.jsonl.
+        \\                                    Counts ending in + go on past the last until the server breaks a limit
         \\  bench bots --scenario=<name> --players=<count> [--port=<port>]
         \\                                    join bots to a server already running on this machine and keep them
         \\                                    playing, to watch them from a client, until stopped
@@ -156,20 +170,11 @@ fn parseOption(settings: *Settings, argument: []const u8) !void {
     } else if (std.mem.eql(u8, name, "--scenario")) {
         settings.scenario = try parseName(scenario.Kind, value);
     } else if (std.mem.eql(u8, name, "--players")) {
-        var list: std.ArrayList(usize) = .empty;
-        var items = std.mem.tokenizeScalar(u8, value, ',');
-        while (items.next()) |item| try list.append(std.heap.page_allocator, try std.fmt.parseInt(usize, item, 10));
-        settings.players = list.items;
+        settings.players = try parseCounts(settings, value);
     } else if (std.mem.eql(u8, name, "--cows")) {
-        var list: std.ArrayList(usize) = .empty;
-        var items = std.mem.tokenizeScalar(u8, value, ',');
-        while (items.next()) |item| try list.append(std.heap.page_allocator, try std.fmt.parseInt(usize, item, 10));
-        settings.cows = list.items;
+        settings.cows = try parseCounts(settings, value);
     } else if (std.mem.eql(u8, name, "--items")) {
-        var list: std.ArrayList(usize) = .empty;
-        var items = std.mem.tokenizeScalar(u8, value, ',');
-        while (items.next()) |item| try list.append(std.heap.page_allocator, try std.fmt.parseInt(usize, item, 10));
-        settings.items = list.items;
+        settings.items = try parseCounts(settings, value);
     } else if (std.mem.eql(u8, name, "--warmup")) {
         settings.warmup_s = try std.fmt.parseInt(u64, value, 10);
     } else if (std.mem.eql(u8, name, "--seconds")) {
@@ -210,6 +215,54 @@ fn parseOption(settings: *Settings, argument: []const u8) !void {
         std.log.err("unknown option {s}", .{argument});
         return error.InvalidArguments;
     }
+}
+
+/// Counts between commas, rising. Those after a closing + go on from the last until the server
+/// breaks a limit.
+fn parseCounts(settings: *Settings, value: []const u8) ![]const usize {
+    const open = std.mem.endsWith(u8, value, "+");
+    var list: std.ArrayList(usize) = .empty;
+    var items = std.mem.tokenizeScalar(u8, if (open) value[0 .. value.len - 1] else value, ',');
+    while (items.next()) |item| try list.append(std.heap.page_allocator, try std.fmt.parseInt(usize, item, 10));
+    settings.open = settings.open or open;
+    return list.items;
+}
+
+/// The counts past `last` a ramp goes on to: half again, then the next power of two, two of them
+/// at a time, as each is a stretch on a server of its own with room for just the most of them.
+/// Nothing past `room`, which the last of them is if the next would go over it.
+fn stretch(last: usize, room: usize, buffer: *[2]usize) []const usize {
+    var count: usize = 0;
+    var from = last;
+    while (count < buffer.len and from < room) {
+        const power = std.math.floorPowerOfTwo(usize, from);
+        const next = @min(room, if (from < power + power / 2) power + power / 2 else 2 * power);
+        buffer[count] = next;
+        count += 1;
+        from = next;
+        // A stretch ends at a power of two.
+        if (std.math.isPowerOfTwo(next)) break;
+    }
+    return buffer[0..count];
+}
+
+test "a ramp goes on half again, then to the next power of two, up to the room there is" {
+    var buffer: [2]usize = undefined;
+    try std.testing.expectEqualSlices(usize, &.{ 768, 1024 }, stretch(512, 2048, &buffer));
+    try std.testing.expectEqualSlices(usize, &.{ 1536, 2048 }, stretch(1024, 2048, &buffer));
+    try std.testing.expectEqualSlices(usize, &.{}, stretch(2048, 2048, &buffer));
+    try std.testing.expectEqualSlices(usize, &.{ 12288, 16384 }, stretch(8192, 22800, &buffer));
+    try std.testing.expectEqualSlices(usize, &.{22800}, stretch(16384, 22800, &buffer));
+    try std.testing.expectEqualSlices(usize, &.{ 49152, 65536 }, stretch(32768, 139432, &buffer));
+    try std.testing.expectEqualSlices(usize, &.{256}, stretch(192, 384, &buffer));
+}
+
+test "a closing + leaves counts open" {
+    var settings: Settings = .{};
+    try std.testing.expectEqualSlices(usize, &.{ 1, 16 }, try parseCounts(&settings, "1,16"));
+    try std.testing.expect(!settings.open);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 16 }, try parseCounts(&settings, "1,16+"));
+    try std.testing.expect(settings.open);
 }
 
 fn parseName(comptime T: type, value: []const u8) !T {
@@ -373,6 +426,9 @@ pub const Result = struct {
     /// Whether the limit was the bots' own CPUs rather than the server, which leaves the most the
     /// server holds unknown beyond the steps before it.
     bot_bound: bool = false,
+    /// Whether the step is the most the scenario has room for, so a ramp that kept up with it
+    /// ended there.
+    filled: bool = false,
     samples: []const Sample = &.{},
     /// The warp scenario's measurement, which has no steps of players.
     warp: Warp = .{},
@@ -636,20 +692,48 @@ const Run = struct {
 
 const limits = config.limits;
 
-/// Measures one server in one scenario. The server starts once, then each count in `steps` comes
-/// in turn, players joining or, in the cows scenario, cows around its one player, settles and is
-/// measured, adding a result for each to `results_path`, until a step breaks a limit. One step is
-/// a plain run.
+/// What a ramp's first stretch found of the server's start, for its later ones to report alike.
+const Startup = struct { startup_s: f64, first_chunk_s: f64, full_view_s: f64 };
+
+/// What a stretch of steps came to: whether every one kept up, and its server's start.
+const Stretch = struct { held: bool, startup: Startup };
+
+/// Measures one server in one scenario: the steps given and, with open counts, on from the last
+/// while it keeps up, in stretches. Each stretch is a server and bots of its own with room for
+/// just the stretch's most, as Lightning Rod's memory goes by its room, which a ramp sized for its
+/// highest count would charge to every step.
 fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: Settings, kind: server_module.Kind, scenario_kind: scenario.Kind, steps: []const usize, results_path: []const u8, host: Host) !void {
-    const summoning = scenario_kind.summons();
-    const most = std.mem.max(usize, steps);
-    const label = if (steps.len == 1) try std.fmt.allocPrint(allocator, "{d}", .{steps[0]}) else "ramp";
-    const directory = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}", .{ settings.out, @tagName(settings.terrain), @tagName(scenario_kind), @tagName(kind), label });
-    std.Io.Dir.cwd().deleteTree(io, directory) catch {};
-    const metrics = try std.fmt.allocPrint(allocator, "/dev/shm/mc-server-bench-{d}", .{linux.getpid()});
-    std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
-    var base: Result = .{
+    const room = scenario_kind.room(settings.terrain);
+    if (!settings.open) {
+        _ = try measureStretch(allocator, io, root, settings, kind, scenario_kind, steps, results_path, host, null, room);
+        return;
+    }
+    var buffer: [2]usize = undefined;
+    var next: []const usize = steps;
+    var startup: ?Startup = null;
+    while (next.len != 0) {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena.deinit();
+        // A stretch past the first that cannot even start its server ends the ramp there, with the
+        // steps before it kept.
+        const last = std.mem.max(usize, next);
+        const came = measureStretch(arena.allocator(), io, root, settings, kind, scenario_kind, next, results_path, host, startup, room) catch |err| {
+            if (startup == null) return err;
+            var ended = try blank(arena.allocator(), io, root, settings, kind, scenario_kind, host);
+            place(&ended, scenario_kind, next[0]);
+            ended.limit = try std.fmt.allocPrint(arena.allocator(), "the server did not start with room for {d} {s}: {s}", .{ last, scenario_kind.counted(), @errorName(err) });
+            ended.problems = try arena.allocator().dupe([]const u8, &.{ended.limit});
+            return append(arena.allocator(), io, results_path, ended);
+        };
+        if (!came.held) return;
+        startup = came.startup;
+        next = stretch(last, room, &buffer);
+    }
+}
+
+/// A result before anything is measured, with what is the same in every one.
+fn blank(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: Settings, kind: server_module.Kind, scenario_kind: scenario.Kind, host: Host) !Result {
+    return .{
         .server = @tagName(kind),
         .version = try server_module.version(kind, allocator, io, root),
         .host = host,
@@ -661,6 +745,29 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
         .repeat = settings.repeat,
         .startup_s = 0,
     };
+}
+
+/// The step's count where its scenario counts it.
+fn place(result: *Result, scenario_kind: scenario.Kind, count: usize) void {
+    result.players = if (scenario_kind.summons()) 1 else count;
+    result.cows = if (scenario_kind == .cows) count else 0;
+    result.items = if (scenario_kind.summons() and scenario_kind != .cows) count else 0;
+}
+
+/// One server's steps. The server starts once, then each count in `steps` comes in turn, players
+/// joining or, in the cows scenario, cows around its one player, settles and is measured, adding a
+/// result for each to `results_path`, until a step breaks a limit. One step is a plain run. A step
+/// that reaches `room` is the last there is.
+fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: Settings, kind: server_module.Kind, scenario_kind: scenario.Kind, steps: []const usize, results_path: []const u8, host: Host, startup: ?Startup, room: usize) !Stretch {
+    const summoning = scenario_kind.summons();
+    const most = std.mem.max(usize, steps);
+    const label = if (startup != null) try std.fmt.allocPrint(allocator, "ramp-{d}", .{steps[0]}) else if (steps.len == 1 and !settings.open) try std.fmt.allocPrint(allocator, "{d}", .{steps[0]}) else "ramp";
+    const directory = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}", .{ settings.out, @tagName(settings.terrain), @tagName(scenario_kind), @tagName(kind), label });
+    std.Io.Dir.cwd().deleteTree(io, directory) catch {};
+    const metrics = try std.fmt.allocPrint(allocator, "/dev/shm/mc-server-bench-{d}", .{linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
+    var base = try blank(allocator, io, root, settings, kind, scenario_kind, host);
 
     if (bot.probe(config.port)) return error.PortInUse;
     const launched = now();
@@ -685,7 +792,7 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
         if (now() - launched > 300 * std.time.ns_per_s) return error.ServerNeverReady;
         try io.sleep(.fromMilliseconds(100), .awake);
     }
-    base.startup_s = seconds(now() - launched);
+    base.startup_s = if (startup) |first| first.startup_s else seconds(now() - launched);
     try server.configure();
 
     var dump: ?linux.fd_t = null;
@@ -724,7 +831,7 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
         const cows = if (scenario_kind == .cows) count else 0;
         const item_count = if (summoning and scenario_kind != .cows) count else 0;
         std.log.info("{s} {s} on {s} terrain with {d} players{s}", .{ @tagName(kind), @tagName(scenario_kind), @tagName(settings.terrain), players, if (cows > 0) try std.fmt.allocPrint(allocator, " among {d} cows", .{cows}) else if (item_count > 0) try std.fmt.allocPrint(allocator, " and {d} items", .{item_count}) else "" });
-        const result = step(allocator, io, settings, &run, kind, scenario_kind, players, cows, item_count, launched, metrics, base) catch |err| failed: {
+        var result = step(allocator, io, settings, &run, kind, scenario_kind, players, cows, item_count, launched, metrics, base) catch |err| failed: {
             var broken = base;
             broken.players = players;
             broken.cows = cows;
@@ -739,11 +846,15 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
             broken.problems = try allocator.dupe([]const u8, &.{broken.limit});
             break :failed broken;
         };
-        // Startup is the first step's, the same for every later one.
-        if (index == 0) {
+        // Startup is the first step's of the ramp's first stretch, the same for every later one.
+        if (startup) |first| {
+            result.first_chunk_s = first.first_chunk_s;
+            result.full_view_s = first.full_view_s;
+        } else if (index == 0) {
             base.first_chunk_s = result.first_chunk_s;
             base.full_view_s = result.full_view_s;
         }
+        result.filled = settings.open and count >= room;
         std.log.info("  {d:.2} cpu ms/tick, {d:.1} tps, {d:.2} mspt, action p99 {d:.1} ms, {d:.0} MB, {d:.1} KB/s per player, {d} problems{s}{s}", .{
             result.window.cpu_ms_per_tick, result.window.tps,                          result.window.mspt.mean_ms, result.window.action_p99_ms,
             result.window.rss_mb_max,      result.window.received_kb_per_s_per_player, result.problems.len,        if (result.limit.len != 0) ", stopping: " else "",
@@ -782,6 +893,7 @@ fn measure(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings:
     try append(allocator, io, results_path, last);
     try writeJson(allocator, io, try std.fs.path.join(allocator, &.{ directory, "result.json" }), last);
     if (last.problems.len != 0) std.log.warn("the run had problems, see {s}", .{results_path});
+    return .{ .held = last.limit.len == 0, .startup = startup orelse .{ .startup_s = base.startup_s, .first_chunk_s = base.first_chunk_s, .full_view_s = base.full_view_s } };
 }
 
 /// Measures how fast a server runs ticks with no one online: it builds the farm, runs the warp's

@@ -45,6 +45,7 @@ measure() {
 
 # The players a ramp adds step by step while the server keeps up, each step settling 10 seconds
 # and measured for 20. One player is the baseline; the steps double while every server keeps up,
-# and grow about half again each time from 128, where servers start to reach their limits.
-steps=1,16,32,64,128,192,256,384,512
+# and grow about half again each time from 128, where servers start to reach their limits. The +
+# goes on past the last until the server breaks a limit or the scenario has room for no more.
+steps=1,16,32,64,128,192,256,384,512+
 ramp=(--warmup=10 --seconds=20)
