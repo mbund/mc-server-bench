@@ -80,6 +80,9 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         \\- **Total KB** is everything a bot received over the whole run, joining included.
         \\- **KB/s** is what a bot received in the measured window, after joining and warming up.
         \\- **KB/chunk** and **Chunks** count chunk packets over the whole run.
+        \\- **MB/join** and **Chunks/join** are, in a join burst, what each player that held its full
+        \\  view received until its burst ended, in place of the three above, and **KB/chunk** is
+        \\  those players' alone.
         \\- **CPU ms/tick** is the CPU time of every server thread, measured from outside the server.
         \\- **mspt** is the server's own tick time, n/a where the server does not report it. Folia's
         \\  is its busiest region's, over the last 15 seconds of each report, with no p99.
@@ -157,6 +160,7 @@ fn chartSection(allocator: std.mem.Allocator, io: std.Io, writer: *std.Io.Writer
         machine_mb = @max(machine_mb, number(run, &.{ "host", "memory_mb" }));
     };
     for (charts.measures) |measure| {
+        if (measure.rate and kind == .@"join-burst") continue;
         var series: std.ArrayList(charts.Series) = .empty;
         for (std.enums.values(server_module.Kind)) |server| {
             const values = try allocator.alloc(?f64, counts.len);
@@ -414,7 +418,14 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
     // Folded away, as a ramp measures many counts.
     try writer.print("<details><summary>{d} {s}</summary>\n\n", .{ players, if (players == 1) kind.counted()[0 .. kind.counted().len - 1] else kind.counted() });
     defer writer.writeAll("</details>\n\n") catch {};
-    try writer.writeAll(
+    const bursting = kind == .@"join-burst";
+    // A join burst's traffic is what each join received, its own bursts' alone: the bots' totals
+    // take in every earlier step's, all other bots, and a rate says how long the bursts took.
+    if (bursting) try writer.writeAll(
+        \\| Server | MB/join | KB/chunk | Chunks/join | CPU ms/tick | mspt mean | mspt p99 | TPS | Action p99 ms | Peak RAM MB | Disk MB | World MB | Problems |
+        \\|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        \\
+    ) else try writer.writeAll(
         \\| Server | Total KB | KB/s | KB/chunk | Chunks | CPU ms/tick | mspt mean | mspt p99 | TPS | Action p99 ms | Peak RAM MB | Disk MB | World MB | Problems |
         \\|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
         \\
@@ -428,7 +439,16 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
         // Per player, over the run until this step was measured.
         const present = @max(1, number(run, &.{"players"}));
         const chunks = number(run, &.{ "bots", "chunks" });
-        try writer.print("| {s} | {d:.0} | {d:.2} | {d:.2} | {d:.0} | {d:.2} | ", .{
+        if (bursting) {
+            try writer.print("| {s} | ", .{try rowName(allocator, server, repeat, repeated.len > 1)});
+            // None of a burst whose players all failed, or of results from before it was recorded.
+            if (number(run, &.{ "burst", "received", "players" }) == 0) try writer.writeAll("n/a | n/a | n/a | ") else try writer.print("{d:.2} | {d:.2} | {d:.0} | ", .{
+                number(run, &.{ "burst", "received", "mb_per_player" }),
+                number(run, &.{ "burst", "received", "kb_per_chunk" }),
+                number(run, &.{ "burst", "received", "chunks_per_player" }),
+            });
+            try writer.print("{d:.2} | ", .{number(run, &.{ "window", "cpu_ms_per_tick" })});
+        } else try writer.print("| {s} | {d:.0} | {d:.2} | {d:.2} | {d:.0} | {d:.2} | ", .{
             try rowName(allocator, server, repeat, repeated.len > 1),
             number(run, &.{"total_received_mb"}) * 1024 / present,
             number(run, &.{ "window", "received_kb_per_s_per_player" }),

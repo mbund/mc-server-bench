@@ -424,6 +424,47 @@ pub const Burst = struct {
     bot_cpu: f64 = 0,
     /// The bursts timed, short of every one where a burst failed.
     bursts: usize = 0,
+    /// What each of the bursts' players received, from connecting until its burst ended, of those
+    /// that held their full view. A rate would say how long the bursts took instead.
+    received: Received = .{},
+};
+
+/// What players received, each on average.
+pub const Received = struct {
+    players: usize = 0,
+    mb_per_player: f64 = 0,
+    chunks_per_player: f64 = 0,
+    kb_per_chunk: f64 = 0,
+};
+
+/// The bytes and chunks some bots received, summed until they are averaged.
+const Traffic = struct {
+    players: usize = 0,
+    bytes: u64 = 0,
+    chunks: u64 = 0,
+    chunk_bytes: u64 = 0,
+
+    /// Adds the bots of a group that hold their full view.
+    fn add(self: *Traffic, group: []bot.Bot) void {
+        for (group) |*each| {
+            if (each.phase.load(.acquire) == .failed or each.counters.get(.viewed_ns) == 0) continue;
+            self.players += 1;
+            self.bytes += each.counters.get(.bytes_in);
+            self.chunks += each.counters.get(.chunks);
+            self.chunk_bytes += each.counters.get(.chunk_bytes);
+        }
+    }
+
+    fn received(self: Traffic) Received {
+        if (self.players == 0) return .{};
+        const players: f64 = @floatFromInt(self.players);
+        return .{
+            .players = self.players,
+            .mb_per_player = megabytes(self.bytes) / players,
+            .chunks_per_player = @as(f64, @floatFromInt(self.chunks)) / players,
+            .kb_per_chunk = if (self.chunks == 0) 0 else kilobytes(self.chunk_bytes) / @as(f64, @floatFromInt(self.chunks)),
+        };
+    }
 };
 
 /// Percentiles of how long a burst's players took, in seconds.
@@ -1405,6 +1446,7 @@ fn joinBursts(allocator: std.mem.Allocator, run: *Run, settings: Settings, playe
     // Each burst's spawn p100, then first chunk and full view at p50, p95 and p100.
     var timings: [7][burst_repeats]f64 = undefined;
     var bot_cpu: f64 = 0;
+    var taken: Traffic = .{};
     var chunkless: usize = 0;
     var done: usize = 0;
     while (done < burst_repeats) {
@@ -1422,6 +1464,7 @@ fn joinBursts(allocator: std.mem.Allocator, run: *Run, settings: Settings, playe
         _ = try run.wait(settings.view_limit_s, Run.burstViews);
         const bots_after = try process.sample(linux.getpid());
         const burst = swarm.joining();
+        taken.add(burst);
         const chunk = percentiles(burst, .admitted_ns, .first_chunk_ns);
         const view = percentiles(burst, .admitted_ns, .viewed_ns);
         for ([_]f64{ percentiles(burst, .admitted_ns, .spawned_ns).p100_s, chunk.p50_s, chunk.p95_s, chunk.p100_s, view.p50_s, view.p95_s, view.p100_s }, 0..) |value, at| timings[at][done] = value;
@@ -1436,6 +1479,7 @@ fn joinBursts(allocator: std.mem.Allocator, run: *Run, settings: Settings, playe
         .view = .{ .p50_s = median(timings[4][0..done]), .p95_s = median(timings[5][0..done]), .p100_s = median(timings[6][0..done]) },
         .bot_cpu = bot_cpu,
         .bursts = done,
+        .received = taken.received(),
     };
     return chunkless;
 }
@@ -1485,6 +1529,29 @@ test "percentiles of a burst are the gaps a share of its players took no longer 
     try std.testing.expectApproxEqAbs(@as(f64, 0.019), spread.p95_s, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.020), spread.p100_s, 1e-9);
 }
+test "what a burst's players received averages those that hold their view alone" {
+    var input: [16]u8 = undefined;
+    var output: [16]u8 = undefined;
+    var group: [3]bot.Bot = undefined;
+    for (&group, 0..) |*each, index| {
+        each.* = .{ .index = @intCast(index), .input = &input, .output = &output, .random = .init(0) };
+        each.counters.set(.bytes_in, (index + 1) * 1024 * 1024);
+        each.counters.set(.chunks, 4);
+        each.counters.set(.chunk_bytes, 8 * 1024);
+        each.counters.set(.viewed_ns, 1);
+    }
+    // One that never held its view, whose bytes are not a join's.
+    group[2].counters.set(.viewed_ns, 0);
+    var taken: Traffic = .{};
+    taken.add(&group);
+    const received = taken.received();
+    try std.testing.expectEqual(@as(usize, 2), received.players);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), received.mb_per_player, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 4), received.chunks_per_player, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2), received.kb_per_chunk, 1e-9);
+    try std.testing.expectEqual(@as(usize, 0), (Traffic{}).received().players);
+}
+
 test "the median of bursts is the middle one, the lower of two" {
     var three = [_]f64{ 3, 1, 2 };
     try std.testing.expectEqual(@as(f64, 2), median(&three));

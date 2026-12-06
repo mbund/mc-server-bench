@@ -18,6 +18,9 @@ pub const Measure = struct {
     path: []const []const u8,
     /// Whether the value counts only where the server reports its own tick times.
     reported: bool = false,
+    /// Whether the value is a rate over the measured window, which a join burst has none of: its
+    /// window lasts as long as its players take to join.
+    rate: bool = false,
     /// What a result is multiplied by to read in `unit`.
     factor: f64 = 1,
     scale: Scale = .log,
@@ -28,7 +31,9 @@ pub const Measure = struct {
 pub const measures = [_]Measure{
     .{ .title = "CPU time per tick", .unit = "ms", .path = &.{ "window", "cpu_ms_per_tick" } },
     .{ .title = "Mean tick time (mspt)", .unit = "ms", .path = &.{ "window", "mspt", "mean_ms" }, .reported = true, .limit = .{ .value = config.limits.mspt, .label = "tick budget" } },
-    .{ .title = "Received per player", .unit = "KB/s", .path = &.{ "window", "received_kb_per_s_per_player" } },
+    .{ .title = "Received per player", .unit = "KB/s", .path = &.{ "window", "received_kb_per_s_per_player" }, .rate = true },
+    // In a join burst, what each join took, in place of the rate.
+    .{ .title = "Received per join", .unit = "MB", .path = &.{ "burst", "received", "mb_per_player" }, .scale = .linear },
     // Memory reads against the machine's, up to all of it, doubling at every line.
     .{ .title = "Peak memory", .unit = "GB", .path = &.{"peak_rss_mb"}, .factor = 1.0 / 1024.0, .scale = .log2 },
     .{ .title = "Action acknowledged p99", .unit = "ms", .path = &.{ "window", "action_p99_ms" }, .limit = .{ .value = config.limits.action_p99_ms, .label = "limit" } },
