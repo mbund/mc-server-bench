@@ -1514,6 +1514,7 @@ test {
     _ = scenario;
     _ = server_module;
     _ = process;
+    _ = @import("cfb8.zig");
     _ = @import("tile.zig");
     _ = @import("session_server.zig");
     _ = @import("items.zig");

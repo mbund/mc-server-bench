@@ -9,6 +9,7 @@ const java = @import("minecraft_java");
 const scenario = @import("scenario.zig");
 const offlineUuid = @import("session_server.zig").offlineUuid;
 const farm = @import("farm.zig");
+const cfb8 = @import("cfb8.zig");
 
 pub const Version = protocols.version("26.2");
 const Protocol = Version.Protocol;
@@ -22,6 +23,8 @@ const decoded_maximum = 8 * 1024 * 1024;
 /// What each bot holds of its input: whole frames of every packet servers send it in play, chunks
 /// included. A larger frame goes into its worker's `overflow`, one bot's at a time.
 const input_capacity = 64 * 1024;
+/// Room for the largest frame, its length before it.
+const overflow_capacity = cfb8.lead + 5 + frame_maximum + cfb8.slack;
 /// What a bot queues to send in a pass, a few small packets.
 const output_capacity = 8 * 1024;
 const tick_ns = 50 * std.time.ns_per_ms;
@@ -321,7 +324,8 @@ pub const Latency = struct {
     }
 
     pub fn record(self: *Latency, us: u64) void {
-        _ = self.counts[bucket(us)].fetchAdd(1, .monotonic);
+        const count = &self.counts[bucket(us)];
+        count.store(count.load(.monotonic) +% 1, .monotonic);
     }
 };
 
@@ -339,7 +343,9 @@ pub const Counters = struct {
     values: [@typeInfo(Counter).@"enum".field_names.len]std.atomic.Value(u64) = @splat(.init(0)),
 
     pub fn add(self: *Counters, counter: Counter, amount: u64) void {
-        _ = self.values[@intFromEnum(counter)].fetchAdd(amount, .monotonic);
+        // Only the bot's worker adds, so nothing is lost between the two, and neither is locked.
+        const value = &self.values[@intFromEnum(counter)];
+        value.store(value.load(.monotonic) +% amount, .monotonic);
     }
 
     pub fn set(self: *Counters, counter: Counter, value: u64) void {
@@ -385,16 +391,21 @@ pub const Bot = struct {
     /// The AES-CFB8 streams once the bot answered the server's encryption request, as every
     /// server in the bench encrypts, as real servers do.
     sending: ?java.Cipher = null,
-    receiving: ?java.Cipher = null,
-    /// How far the input is decrypted, in place, from its start: every byte before it the bot
-    /// read, while the bodies of frames it passed by, as `skipTo` does, stay as they came.
-    decrypted_to: usize = 0,
+    receiving: ?cfb8.Decipher = null,
+    /// Where the encrypted part of the input starts, once the server encrypts.
+    encrypted_from: usize = cfb8.lead,
     /// The encryption answer was queued, so what follows the frame being read is encrypted.
     encryption_pending: bool = false,
+    /// What was received, as it came: after the `cfb8.lead` bytes received before it, as far as
+    /// `filled`, with `cfb8.slack` bytes past it.
     input: []u8,
-    filled: usize = 0,
+    filled: usize = cfb8.lead,
     output: []u8,
     queued: usize = 0,
+    /// How far the output is encrypted, which its worker does as it sends it.
+    sealed: usize = 0,
+    /// In its worker's list of bots to look at.
+    listed: bool = false,
     /// Requests the worker's ring holds for the bot: a receive into the input after what it
     /// holds, a send of the first `send_pending` bytes of its output, and its connect.
     receive_pending: bool = false,
@@ -495,13 +506,15 @@ pub const Bot = struct {
 
     /// Writes the frame the bot could not read to `failed-frames/<bot>.bin` in the run's directory: a
     /// line of JSON saying what failed and what came before, then everything the input held,
-    /// decrypted as far as `decrypted_to` but for the bodies of frames passed by unread, the frame
-    /// at `frame_start..frame_end` among it. Whether its bytes are a whole stream of the wrong
+    /// decrypted, the frame at `frame_start..frame_end` among it. Whether its bytes are a whole stream of the wrong
     /// length, a stream that turns into another packet partway, or nothing like a frame at all
     /// tells a server's bad bytes from a bot that lost its place.
     fn saveFailure(self: *Bot, worker: *Worker, err: anyerror, buffer: []const u8, frame_start: usize, frame_end: usize) void {
         const directory = worker.swarm.config.failed_frames orelse return;
-        const input = buffer[0..self.filled];
+        const encrypted_from = if (self.receiving != null and !self.encryption_pending) self.encrypted_from else self.filled;
+        @memcpy(worker.plain[0 .. encrypted_from - cfb8.lead], buffer[cfb8.lead..encrypted_from]);
+        self.decrypt(buffer, encrypted_from, self.filled, worker.plain[encrypted_from - cfb8.lead ..]);
+        const input = worker.plain[0 .. self.filled - cfb8.lead];
         var name: [64]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&name, "failed-frames/{s}.bin", .{self.label()}, 0) catch return;
         _ = linux.mkdirat(directory, "failed-frames", 0o755);
@@ -511,8 +524,8 @@ pub const Bot = struct {
         defer _ = linux.close(fd);
         var header_bytes: [2048]u8 = undefined;
         var header: std.Io.Writer = .fixed(&header_bytes);
-        header.print("{{\"bot\":\"{s}\",\"error\":\"{s}\",\"phase\":\"{s}\",\"compressed\":{},\"encrypted\":{},\"overflow\":{},\"frame_start\":{d},\"frame_end\":{d},\"input_bytes\":{d},\"decrypted_to\":{d},\"frames_read\":{d},\"recent\":[", .{
-            self.label(), @errorName(err), @tagName(self.phase.load(.monotonic)), self.compressed, self.receiving != null, self.large, frame_start, frame_end, input.len, self.decrypted_to, self.recent_count,
+        header.print("{{\"bot\":\"{s}\",\"error\":\"{s}\",\"phase\":\"{s}\",\"compressed\":{},\"encrypted\":{},\"overflow\":{},\"frame_start\":{d},\"frame_end\":{d},\"input_bytes\":{d},\"encrypted_from\":{d},\"frames_read\":{d},\"recent\":[", .{
+            self.label(), @errorName(err), @tagName(self.phase.load(.monotonic)), self.compressed, self.receiving != null, self.large, frame_start - cfb8.lead, frame_end - cfb8.lead, input.len, encrypted_from - cfb8.lead, self.recent_count,
         }) catch return;
         // Oldest first: packet id, bytes on the wire, bytes decoded.
         const kept = @min(self.recent_count, self.recent.len);
@@ -537,9 +550,9 @@ pub const Bot = struct {
         self.failure = err;
         const moment = now();
         const state = std.fmt.bufPrint(&self.state, "{s}, spawned {}, placed {}, read {d} ms and sent {d} ms before, {d} keep alives, receiving {}, awaiting overflow {}, holding {d} B, queued {d} B", .{
-            @tagName(self.phase.load(.monotonic)),              self.spawned,                                      self.placed,
+            @tagName(self.phase.load(.monotonic)),              self.spawned,                                       self.placed,
             (moment -| self.last_read_ns) / std.time.ns_per_ms, (moment -| self.last_sent_ns) / std.time.ns_per_ms, self.counters.get(.keepalives),
-            self.receive_pending,                               self.waiting_overflow,                              self.filled,
+            self.receive_pending,                               self.waiting_overflow,                              self.filled - cfb8.lead,
             self.queued,
         }) catch "";
         self.state_len = @intCast(state.len);
@@ -584,10 +597,6 @@ pub const Bot = struct {
         }
         @memcpy(self.output[self.queued..][0..packet.len], packet);
         self.queued += packet.len;
-        if (self.sending) |*cipher| {
-            const framed = self.output[self.queued - header_len - length .. self.queued];
-            cipher.transform(.encrypt, framed, framed);
-        }
         self.counters.add(.packets_out, 1);
     }
 
@@ -607,7 +616,6 @@ pub const Bot = struct {
         @memcpy(framed[0..header_len], header[0..header_len]);
         @memcpy(framed[header_len..][0..size_len], size[0..size_len]);
         @memcpy(framed[header_len + size_len ..], body);
-        if (self.sending) |*cipher| cipher.transform(.encrypt, framed, framed);
         self.queued += length;
         self.counters.add(.packets_out, 1);
     }
@@ -618,6 +626,7 @@ pub const Bot = struct {
         self.counters.add(.bytes_out, count);
         std.mem.copyForwards(u8, self.output[0 .. self.queued - count], self.output[count..self.queued]);
         self.queued -= count;
+        self.sealed -= count;
         self.send_pending = 0;
     }
 
@@ -628,7 +637,9 @@ pub const Bot = struct {
         self.fd = @intCast(socket);
         self.sending = null;
         self.receiving = null;
-        self.decrypted_to = 0;
+        self.sealed = 0;
+        self.filled = cfb8.lead;
+        self.encrypted_from = cfb8.lead;
         self.encryption_pending = false;
         const one: i32 = 1;
         _ = linux.setsockopt(self.fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(i32));
@@ -658,16 +669,16 @@ pub const Bot = struct {
     /// frame now in it.
     fn received(self: *Bot, worker: *Worker, result: usize) !void {
         const buffer = self.inputBuffer(worker);
-        assert(result > 0 and result <= buffer.len - self.filled);
+        assert(result > 0 and result <= buffer.len - cfb8.slack - self.filled);
         self.filled += result;
 
-        var start: usize = 0;
+        var start: usize = cfb8.lead;
         // The whole length of the frame left incomplete, once its length arrived.
         var incomplete: usize = 0;
         while (start < self.filled) {
             // The frame's length and the start of its packet, which the bot reads of every frame.
-            self.decryptTo(buffer, @min(self.filled, start + head_bytes));
-            const length, const prefix = readVarint(buffer[start..self.filled]) catch |err| switch (err) {
+            const head = if (self.receiving) |*decipher| decipher.bytes(buffer, start) else buffer[start..][0..cfb8.step].*;
+            const length, const prefix = readVarint(head[0..@min(head.len, self.filled - start)]) catch |err| switch (err) {
                 error.Incomplete => break,
                 else => {
                     self.saveFailure(worker, err, buffer, start, self.filled);
@@ -683,28 +694,33 @@ pub const Bot = struct {
                 incomplete = end - start;
                 break;
             }
-            self.frame(worker, buffer, start + prefix, end) catch |err| {
+            self.frame(worker, buffer, start + prefix, end, head[prefix..]) catch |err| {
                 self.saveFailure(worker, err, buffer, start, end);
                 return err;
             };
             if (self.phase.load(.monotonic) == .failed or self.phase.load(.monotonic) == .left) return;
             start = end;
-            // What arrived after the encryption request is encrypted, none of it decrypted yet.
+            // What arrived after the encryption request is encrypted, as if the secret came
+            // before it.
             if (self.encryption_pending) {
-                self.decrypted_to = end;
+                buffer[end - cfb8.lead ..][0..cfb8.lead].* = self.receiving.?.secret;
+                self.encrypted_from = end;
                 self.encryption_pending = false;
             }
         }
-        std.mem.copyForwards(u8, buffer[0 .. self.filled - start], buffer[start..self.filled]);
-        self.filled -= start;
-        self.decrypted_to -= start;
+        if (start > cfb8.lead) {
+            std.mem.copyForwards(u8, buffer[0 .. self.filled - start + cfb8.lead], buffer[start - cfb8.lead .. self.filled]);
+            self.filled -= start - cfb8.lead;
+            self.encrypted_from = cfb8.lead;
+        }
         if (self.large) {
             // It received exactly the rest of its large frame, so nothing follows it.
-            if (self.filled == 0) {
+            if (self.filled == cfb8.lead) {
+                @memcpy(self.input[0..cfb8.lead], buffer[0..cfb8.lead]);
                 self.large = false;
                 worker.overflow_owner = null;
             }
-        } else if (incomplete > self.input.len) {
+        } else if (cfb8.lead + incomplete + cfb8.slack > self.input.len) {
             self.frame_total = incomplete;
             self.waiting_overflow = true;
         }
@@ -725,83 +741,83 @@ pub const Bot = struct {
             self.waiting_overflow = false;
         }
         // Only the rest of the large frame, so that the overflow holds no more than it.
-        if (self.large) return worker.overflow[self.filled..self.frame_total];
-        return self.input[self.filled..];
+        if (self.large) return worker.overflow[self.filled .. cfb8.lead + self.frame_total];
+        return self.input[self.filled .. self.input.len - cfb8.slack];
     }
 
-    /// Decrypts the input in place up to `to`, on from as far as it was, as the server's stream
-    /// goes on.
-    fn decryptTo(self: *Bot, buffer: []u8, to: usize) void {
-        if (to <= self.decrypted_to) return;
-        if (self.receiving) |*cipher| cipher.transform(.decrypt, buffer[self.decrypted_to..to], buffer[self.decrypted_to..to]);
-        self.decrypted_to = to;
+    /// The input from `from` to `to`, decrypted, into the start of `out`.
+    fn decrypt(self: *const Bot, buffer: []const u8, from: usize, to: usize, out: []u8) void {
+        if (self.receiving) |*decipher| decipher.stretch(buffer, from, to, out) else @memcpy(out[0 .. to - from], buffer[from..to]);
     }
 
-    /// Passes the input by up to `to` without decrypting it. CFB8 goes on from the 16 bytes of
-    /// ciphertext before any byte, which are still in the input as they came, or, as far as fewer
-    /// were passed by, in the cipher's register.
-    fn skipTo(self: *Bot, buffer: []const u8, to: usize) void {
-        if (to <= self.decrypted_to) return;
-        if (self.receiving) |*cipher| {
-            const passed = to - self.decrypted_to;
-            if (passed >= cipher.feedback.len) {
-                @memcpy(&cipher.feedback, buffer[to - cipher.feedback.len .. to]);
-            } else {
-                std.mem.copyForwards(u8, cipher.feedback[0 .. cipher.feedback.len - passed], cipher.feedback[passed..]);
-                @memcpy(cipher.feedback[cipher.feedback.len - passed ..], buffer[self.decrypted_to..to]);
+    /// Handles the frame at `buffer[from..to]`, whose first bytes are `head`, followed by others
+    /// if it is shorter. In play, every bot but the first decodes a packet only as far as it
+    /// reads it, as most of what servers send, entities moving above all, is only counted: its
+    /// id, and what `wants` says of it, and passes the rest by. The first bot decodes everything
+    /// whole, checking every server's frames decrypt and inflate as a client's would.
+    fn frame(self: *Bot, worker: *Worker, buffer: []const u8, from: usize, to: usize, head: []const u8) !void {
+        if (self.phase.load(.monotonic) != .play or self.index == 0) return self.readWhole(worker, buffer, from, to);
+        // Most packets are small, so neither compressed nor with an id past the head.
+        const known = head[0..@min(head.len, to - from)];
+        const compressed: usize = @intFromBool(self.compressed);
+        if (known.len >= compressed + 2 and (!self.compressed or known[0] == 0)) {
+            const low = known[compressed];
+            const high = known[compressed + 1];
+            if (low < 0x80 or high < 0x80) {
+                const id: usize = if (low < 0x80) low else @as(usize, low & 0x7f) | @as(usize, high) << 7;
+                const want: Want = if (id < wants.len) wants[id] else .nothing;
+                if (want == .nothing or (want == .items and self.item_positions == null)) {
+                    self.account(@intCast(id), to - from, to - from - compressed);
+                    return;
+                }
+                if (want == .whole) return self.readWhole(worker, buffer, from, to);
             }
         }
-        self.decrypted_to = to;
+        return self.readStart(worker, buffer, from, to);
     }
 
-    /// Handles the frame at `buffer[from..to]`, decrypted as far as its start. In play, every bot
-    /// but the first decodes a packet only as far as it reads it, as most of what servers send,
-    /// chunks above all, is only counted: its id, a chunk's position, and the whole of the few
-    /// small packets the bots answer, as `read_whole` lists, and passes the rest by. The first
-    /// bot decodes everything whole, checking every server's frames decrypt and inflate as a
-    /// client's would.
-    fn frame(self: *Bot, worker: *Worker, buffer: []u8, from: usize, to: usize) !void {
-        // A frame no longer than the start every frame is decrypted as far as is read whole.
-        if (self.phase.load(.monotonic) != .play or self.index == 0 or to <= self.decrypted_to) {
-            self.decryptTo(buffer, to);
-            return self.whole(worker, buffer[from..to]);
-        }
-        const head = buffer[from..self.decrypted_to];
-        var body: []const u8 = head;
+    fn readWhole(self: *Bot, worker: *Worker, buffer: []const u8, from: usize, to: usize) !void {
+        self.decrypt(buffer, from, to, worker.plain);
+        return self.whole(worker, worker.plain[0 .. to - from]);
+    }
+
+    /// Reads the packet of the frame at `buffer[from..to]` only as far as the bot wants of it. Out
+    /// of line, as chunks are what it reads mostly, whose room on the stack no other frame needs.
+    noinline fn readStart(self: *Bot, worker: *Worker, buffer: []const u8, from: usize, to: usize) !void {
+        var head: [start_bytes + cfb8.slack]u8 = undefined;
+        const taken = @min(to - from, start_bytes);
+        self.decrypt(buffer, from, from + taken, &head);
+        var body: []const u8 = head[0..taken];
         var decoded = to - from;
         var peeked: [peek_maximum]u8 = undefined;
         var start = from;
         var inflated = false;
         if (self.compressed) {
-            const length, const prefix = try readVarint(head);
-            body = head[prefix..];
+            const length, const prefix = try readVarint(body);
+            body = body[prefix..];
             decoded -= prefix;
             start += prefix;
             if (length != 0) {
                 if (length < 0 or length > decoded_maximum) return error.InvalidPacket;
                 decoded = @intCast(length);
                 inflated = true;
-                body = try self.peek(buffer, start, to, peeked[0..@min(peeked.len, decoded)]);
+                body = try self.peek(worker, buffer, start, to, peeked[0..@min(peeked.len, decoded)]);
             }
         }
         var reader: Reader = .{ .bytes = body };
         const id = try reader.varint();
-        if (readsWhole(id, worker.swarm.config.kind)) {
-            self.decryptTo(buffer, to);
-            return self.whole(worker, buffer[from..to]);
-        }
+        const want: Want = if (id >= 0 and id < wants.len) wants[@intCast(id)] else .nothing;
+        if (want == .whole or (id == Protocol.play.toClient.packetId(.map_chunk) and worker.swarm.config.kind == .warp)) return self.readWhole(worker, buffer, from, to);
         // A chunk near spawn in `wander` is read on through its heightmaps, which bots walk on.
-        var longer: [ground_peek]u8 = undefined;
         if (id == Protocol.play.toClient.packetId(.map_chunk) and self.walksOn(reader)) {
-            body = if (inflated) try self.peek(buffer, start, to, longer[0..@min(longer.len, decoded)]) else plain: {
+            body = if (inflated) try self.peek(worker, buffer, start, to, worker.ground_start[0..@min(worker.ground_start.len, decoded)]) else plain: {
                 const end = @min(to, start + ground_peek);
-                self.decryptTo(buffer, end);
-                break :plain buffer[start..end];
+                self.decrypt(buffer, start, end, worker.plain);
+                break :plain worker.plain[0 .. end - start];
             };
             reader = .{ .bytes = body };
             _ = try reader.varint();
         }
-        self.skipTo(buffer, to);
         self.account(id, to - from, decoded);
         try self.playPacket(worker, id, &reader, to - from);
     }
@@ -819,12 +835,12 @@ pub const Bot = struct {
     /// The first `output.len` bytes the compressed packet at `buffer[from..to]` decodes to,
     /// decrypting and inflating only as much of it as they take: the start of a stream, rarely
     /// more than its first few hundred bytes.
-    fn peek(self: *Bot, buffer: []u8, from: usize, to: usize, output: []u8) ![]const u8 {
+    fn peek(self: *const Bot, worker: *Worker, buffer: []const u8, from: usize, to: usize, output: []u8) ![]const u8 {
         var taken: usize = 256;
         while (true) : (taken *= 8) {
             const end = @min(to, from + taken);
-            self.decryptTo(buffer, end);
-            if (inflatePrefix(buffer[from..end], output)) |_| {
+            self.decrypt(buffer, from, end, worker.plain);
+            if (inflatePrefix(&worker.inflating, worker.plain[0 .. end - from], output)) |_| {
                 return output;
             } else |err| if (end == to) return err;
         }
@@ -917,8 +933,9 @@ pub const Bot = struct {
         packet.string(secret_bytes);
         packet.string(token_bytes);
         try self.queueCompressible(worker, packet.bytes());
+        self.sealed = self.queued;
         self.sending = java.Cipher.init(secret);
-        self.receiving = java.Cipher.init(secret);
+        self.receiving = .init(secret);
         self.encryption_pending = true;
     }
 
@@ -978,21 +995,24 @@ pub const Bot = struct {
         }
     }
 
-    /// The play packets `playPacket` reads past their start, which bots decode whole, and in the
-    /// warp scenario chunks, whose blocks its check counts. Every other packet comes decoded only
-    /// as far as `peek_maximum` bytes, so a packet read further and left off here reads truncated
-    /// and fails the bot, its frame saved, rather than reading wrong.
-    const read_whole = [_]Protocol.play.toClient.PacketName{
-        .unload_chunk, .ping_response, .keep_alive,     .ping,                       .update_time,         .login,           .spawn_position,
-        .position,     .spawn_entity,  .entity_destroy, .acknowledge_player_digging, .start_configuration, .kick_disconnect,
-    };
+    /// How much of a packet the bot reads in play: only its id, its first `peek_maximum` bytes, as
+    /// many where it keeps track of items, or all of it. A packet read further than it wants
+    /// reads truncated and fails the bot, its frame saved, rather than reading wrong.
+    const Want = enum(u8) { nothing, items, start, whole };
 
-    fn readsWhole(id: i32, kind: scenario.Kind) bool {
+    /// What the bot wants of each packet, by its id: all that `playPacket` handles.
+    const wants = wants: {
         const In = Protocol.play.toClient;
-        if (id == In.packetId(.map_chunk)) return kind == .warp;
-        inline for (read_whole) |name| if (id == In.packetId(name)) return true;
-        return false;
-    }
+        var table: [256]Want = @splat(.nothing);
+        for ([_]In.PacketName{
+            .unload_chunk, .ping_response, .keep_alive,     .ping,                       .update_time,         .login,           .spawn_position,
+            .position,     .spawn_entity,  .entity_destroy, .acknowledge_player_digging, .start_configuration, .kick_disconnect,
+        }) |name| table[@intCast(In.packetId(name))] = .whole;
+        // A chunk in the warp scenario is read whole all the same, as its check counts its blocks.
+        for ([_]In.PacketName{ .map_chunk, .chunk_batch_finished, .block_change, .multi_block_change }) |name| table[@intCast(In.packetId(name))] = .start;
+        for ([_]In.PacketName{ .rel_entity_move, .entity_move_look, .entity_teleport, .sync_entity_position }) |name| table[@intCast(In.packetId(name))] = .items;
+        break :wants table;
+    };
 
     fn playPacket(self: *Bot, worker: *Worker, id: i32, reader: *Reader, frame_bytes: usize) !void {
         const In = Protocol.play.toClient;
@@ -1383,6 +1403,11 @@ const Worker = struct {
     /// Input for the one bot at a time whose frame is larger than its own.
     overflow: []u8,
     overflow_owner: ?u32 = null,
+    /// Where bots decrypt what they read of a frame.
+    plain: []u8,
+    /// Where bots inflate the start of a chunk they read on into, and of any packet.
+    ground_start: [ground_peek]u8 = undefined,
+    inflating: [ground_peek + 258]u8 = undefined,
     workspace: java.Wire.Workspace,
     /// Made on the worker's own thread as it starts, with room for `ring_entries`.
     ring: linux.IoUring = undefined,
@@ -1393,6 +1418,15 @@ const Worker = struct {
     alarm_time: linux.kernel_timespec = undefined,
     /// When the worker next reads every socket.
     next_read: u64 = 0,
+    /// When each bot next acts, or never, as of the last pass that looked at every bot: apart
+    /// from the bots, so a pass an action is due in, most of them, reads little more than it.
+    due: []u64,
+    /// Bots to look at before the next pass that looks at every one: to send for, or read again.
+    list: []usize,
+    listed: usize = 0,
+    /// Bots to send for together, whose output is encrypted side by side.
+    sends: [java.Cipher.stream_lanes]usize = undefined,
+    sends_count: usize = 0,
     thread: ?std.Thread = null,
 
     const Request = enum(u2) { receive, send, connect, alarm };
@@ -1415,6 +1449,8 @@ const Worker = struct {
             };
         defer self.ring.deinit();
         var next_tick = swarm.started_ns;
+        var next_join: u64 = std.math.maxInt(u64);
+        var seen: u64 = 0;
         var tick: u64 = 0;
         while (!swarm.stopping.load(.acquire)) {
             const moment = now();
@@ -1424,34 +1460,13 @@ const Worker = struct {
                 // A worker that fell behind reads from now on rather than bursting the reads it missed.
                 if (self.next_read <= moment) self.next_read = moment + swarm.config.read_interval_ns;
             }
-            // Bots the bench let go close their connections, as a client leaving does.
-            for (swarm.bots[self.first..self.last]) |*bot| {
-                if (!bot.leave.load(.acquire)) continue;
-                const phase = bot.phase.load(.monotonic);
-                if (phase == .left or phase == .failed) continue;
-                bot.close();
-                bot.phase.store(.left, .release);
+            const revision = swarm.revision.load(.acquire);
+            if (revision != seen or moment >= next_join) {
+                seen = revision;
+                next_join = self.admit(moment);
             }
-            var next_join: u64 = std.math.maxInt(u64);
-            for (swarm.bots[self.first..self.last], self.first..) |*bot, index| {
-                if (bot.phase.load(.monotonic) != .waiting or bot.fd >= 0) continue;
-                const due = bot.due_ns.load(.acquire);
-                if (due == std.math.maxInt(u64)) continue;
-                if (moment < due) {
-                    next_join = @min(next_join, due);
-                    continue;
-                }
-                bot.open() catch |err| {
-                    bot.fail(err, "could not open a socket");
-                    continue;
-                };
-                _ = self.ring.connect(tag(index, .connect), bot.fd, @ptrCast(&swarm.address), @sizeOf(linux.sockaddr.in)) catch |err| {
-                    bot.fail(err, "could not connect");
-                    continue;
-                };
-                bot.connect_pending = true;
-            }
-            if (moment >= next_tick) {
+            const ticking = moment >= next_tick;
+            if (ticking) {
                 for (swarm.bots[self.first..self.last]) |*bot| {
                     if (bot.phase.load(.monotonic) != .play or !bot.spawned) continue;
                     bot.ping() catch |err| bot.fail(err, "ping failed");
@@ -1464,40 +1479,39 @@ const Worker = struct {
                 if (next_tick + std.time.ns_per_s < moment) next_tick = moment + tick_ns;
             }
 
+            // Most passes are for one bot's action, or for what a few received. Only those that
+            // read or tick look at every bot.
+            const every = reading or ticking;
+            if (every) for (swarm.bots[self.first..self.last], self.due) |*bot, *due| {
+                due.* = if (bot.phase.load(.monotonic) == .play and bot.spawned) bot.action_due_ns else std.math.maxInt(u64);
+            };
             var next_action: u64 = std.math.maxInt(u64);
-            for (swarm.bots[self.first..self.last]) |*bot| {
-                if (bot.phase.load(.monotonic) != .play or !bot.spawned) continue;
-                if (moment >= bot.action_due_ns) bot.act(moment) catch |err| bot.fail(err, "action failed");
-                next_action = @min(next_action, bot.action_due_ns);
+            for (self.due) |due| next_action = @min(next_action, due);
+            if (moment >= next_action) {
+                next_action = std.math.maxInt(u64);
+                for (self.due, self.first..) |*due, index| {
+                    if (moment >= due.*) {
+                        const bot = &swarm.bots[index];
+                        if (bot.phase.load(.monotonic) == .play) {
+                            bot.act(moment) catch |err| bot.fail(err, "action failed");
+                            due.* = bot.action_due_ns;
+                            self.look(bot);
+                        } else due.* = std.math.maxInt(u64);
+                    }
+                    next_action = @min(next_action, due.*);
+                }
             }
 
-            for (swarm.bots[self.first..self.last], self.first..) |*bot, index| {
-                if (bot.fd < 0) {
-                    // A bot that failed gives the overflow back.
-                    if (self.overflow_owner == bot.index) self.overflow_owner = null;
-                    continue;
-                }
-                if (bot.connect_pending) continue;
-                // What piled up since the last read, at once, without waiting for more: nothing in
-                // the ring waits on a socket, so data arriving wakes no one.
-                if (!bot.receive_pending and (reading or bot.read_again)) receive: {
-                    const span = bot.receiveSpan(self) orelse break :receive;
-                    _ = self.ring.recv(tag(index, .receive), bot.fd, .{ .buffer = span }, linux.MSG.DONTWAIT) catch |err| {
-                        bot.fail(err, "could not receive");
-                        continue;
-                    };
-                    bot.receive_pending = true;
-                    bot.receive_room = span.len;
-                    bot.read_again = false;
-                }
-                if (bot.send_pending == 0 and bot.queued > 0) {
-                    _ = self.ring.send(tag(index, .send), bot.fd, bot.output[0..bot.queued], 0) catch |err| {
-                        bot.fail(err, "could not send");
-                        continue;
-                    };
-                    bot.send_pending = bot.queued;
-                }
+            const listed = self.listed;
+            for (self.list[0..listed]) |index| swarm.bots[index].listed = false;
+            self.listed = 0;
+            if (every) {
+                for (self.first..self.last) |index| self.serve(index, reading);
+            } else {
+                // A bot looked at lists itself again no further than where it was.
+                for (0..listed) |position| self.serve(self.list[position], false);
             }
+            self.send();
 
             // The ring wakes the worker at the next tick, join, action or read, unless an earlier
             // timeout already will.
@@ -1515,6 +1529,98 @@ const Worker = struct {
         for (swarm.bots[self.first..self.last]) |*bot| bot.close();
     }
 
+    /// Closes the connections of bots the bench let go, as a client leaving does, and opens those
+    /// of bots due to join. Returns when the next one is.
+    fn admit(self: *Worker, moment: u64) u64 {
+        const swarm = self.swarm;
+        var next_join: u64 = std.math.maxInt(u64);
+        for (swarm.bots[self.first..self.last], self.first..) |*bot, index| {
+            if (bot.leave.load(.acquire)) {
+                const phase = bot.phase.load(.monotonic);
+                if (phase == .left or phase == .failed) continue;
+                bot.close();
+                bot.phase.store(.left, .release);
+                continue;
+            }
+            if (bot.phase.load(.monotonic) != .waiting or bot.fd >= 0) continue;
+            const due = bot.due_ns.load(.acquire);
+            if (due == std.math.maxInt(u64)) continue;
+            if (moment < due) {
+                next_join = @min(next_join, due);
+                continue;
+            }
+            bot.open() catch |err| {
+                bot.fail(err, "could not open a socket");
+                continue;
+            };
+            _ = self.ring.connect(tag(index, .connect), bot.fd, @ptrCast(&swarm.address), @sizeOf(linux.sockaddr.in)) catch |err| {
+                bot.fail(err, "could not connect");
+                continue;
+            };
+            bot.connect_pending = true;
+        }
+        return next_join;
+    }
+
+    /// Has the next pass look at the bot, whether or not it looks at every one.
+    fn look(self: *Worker, bot: *Bot) void {
+        if (bot.listed) return;
+        bot.listed = true;
+        self.list[self.listed] = bot.index;
+        self.listed += 1;
+    }
+
+    /// Puts what the bot needs into the ring: a receive if it is to read, and a send if it has
+    /// something to, with those of others.
+    fn serve(self: *Worker, index: usize, reading: bool) void {
+        const bot = &self.swarm.bots[index];
+        if (bot.fd < 0) {
+            // A bot that failed gives the overflow back.
+            if (self.overflow_owner == bot.index) self.overflow_owner = null;
+            return;
+        }
+        if (bot.connect_pending) return;
+        // What piled up since the last read, at once, without waiting for more: nothing in the
+        // ring waits on a socket, so data arriving wakes no one.
+        if (!bot.receive_pending and (reading or bot.read_again)) receive: {
+            const span = bot.receiveSpan(self) orelse {
+                self.look(bot);
+                break :receive;
+            };
+            _ = self.ring.recv(tag(index, .receive), bot.fd, .{ .buffer = span }, linux.MSG.DONTWAIT) catch |err| return bot.fail(err, "could not receive");
+            bot.receive_pending = true;
+            bot.receive_room = span.len;
+            bot.read_again = false;
+        }
+        if (bot.send_pending == 0 and bot.queued > 0) {
+            self.sends[self.sends_count] = index;
+            self.sends_count += 1;
+            if (self.sends_count == self.sends.len) self.send();
+        }
+    }
+
+    /// Sends what the bots gathered queued, encrypted.
+    fn send(self: *Worker) void {
+        var streams: [java.Cipher.stream_lanes]java.Cipher.Stream = undefined;
+        var count: usize = 0;
+        for (self.sends[0..self.sends_count]) |index| {
+            const bot = &self.swarm.bots[index];
+            if (bot.sending) |*cipher| if (bot.sealed < bot.queued) {
+                streams[count] = .{ .cipher = cipher, .bytes = bot.output[bot.sealed..bot.queued] };
+                count += 1;
+            };
+            bot.sealed = bot.queued;
+        }
+        java.Cipher.encryptStreams(streams[0..count]);
+        for (self.sends[0..self.sends_count]) |index| {
+            const bot = &self.swarm.bots[index];
+            if (self.ring.send(tag(index, .send), bot.fd, bot.output[0..bot.queued], 0)) |_| {
+                bot.send_pending = bot.queued;
+            } else |err| bot.fail(err, "could not send");
+        }
+        self.sends_count = 0;
+    }
+
     fn complete(self: *Worker, completion: linux.io_uring_cqe) void {
         const request: Request = @enumFromInt(completion.user_data & 3);
         const index = completion.user_data >> 2;
@@ -1529,6 +1635,7 @@ const Worker = struct {
             .send => {},
             .alarm => unreachable,
         }
+        defer if (bot.read_again or (bot.queued > 0 and bot.send_pending == 0)) self.look(bot);
         // A bot that failed shut its socket, which ends what it had in the ring.
         if (bot.fd < 0) {
             if (request == .send) bot.send_pending = 0;
@@ -1569,6 +1676,8 @@ pub const Swarm = struct {
     workers: []Worker,
     started_ns: u64 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
+    /// Counts the times the bench let bots join or leave, for workers to tell when it did.
+    revision: std.atomic.Value(u64) = .init(0),
     /// Bots allowed to join, the first ones by index.
     admitted: usize = 0,
     /// The first of the bots still meant to play: those before it were let go.
@@ -1597,7 +1706,7 @@ pub const Swarm = struct {
         for (self.bots, 0..) |*bot, index| {
             bot.* = .{
                 .index = @intCast(index),
-                .input = try allocator.alloc(u8, input_capacity),
+                .input = try allocator.alloc(u8, cfb8.lead + input_capacity + cfb8.slack),
                 .output = try allocator.alloc(u8, output_capacity),
                 .random = .init(0x5eed_0000 + index),
                 .ground = self.ground,
@@ -1617,10 +1726,13 @@ pub const Swarm = struct {
                 .first = first,
                 .last = last,
                 .decoded = try allocator.alloc(u8, decoded_maximum),
-                .overflow = try allocator.alloc(u8, frame_maximum + 8),
+                .overflow = try allocator.alloc(u8, overflow_capacity),
+                .plain = try allocator.alloc(u8, overflow_capacity),
                 .workspace = try java.Wire.Workspace.init(allocator),
                 // Room for each bot's receive, send and connect, and the timeouts in between.
                 .ring_entries = try std.math.ceilPowerOfTwo(u16, @intCast(3 * (last - first) + 16)),
+                .due = try allocator.alloc(u64, last - first),
+                .list = try allocator.alloc(usize, last - first),
                 .completions = try allocator.alloc(linux.io_uring_cqe, 6 * (last - first) + 32),
             };
         }
@@ -1642,12 +1754,14 @@ pub const Swarm = struct {
             each.counters.set(.admitted_ns, due);
             each.due_ns.store(due, .release);
         }
+        _ = self.revision.fetchAdd(1, .release);
         self.admitted = players;
     }
 
     /// Has every bot admitted so far leave, so the next admitted play on their own.
     pub fn release(self: *Swarm) void {
         for (self.bots[self.from..self.admitted]) |*each| each.leave.store(true, .release);
+        _ = self.revision.fetchAdd(1, .release);
         self.from = self.admitted;
     }
 
@@ -1877,15 +1991,14 @@ fn readVarint(bytes: []const u8) !struct { i32, usize } {
 /// is never read, and inflating all of it was most of what the bots spent. Fails when
 /// `compressed` ends before them, as it does when only the start of a stream was decrypted. The
 /// stream's checksum, at its end, goes unchecked.
-fn inflatePrefix(compressed: []const u8, output: []u8) !void {
+fn inflatePrefix(room: *[ground_peek + 258]u8, compressed: []const u8, output: []u8) !void {
     var input: std.Io.Reader = .fixed(compressed);
     // Decoding straight into the output, with no window of its own, as nothing it decodes this
     // early refers further back than the output holds.
     var decompress: std.compress.flate.Decompress = .init(&input, .zlib, &.{});
     // Room for a whole match past the bytes wanted, which a match may write in one piece.
-    var room: [ground_peek + 258]u8 = undefined;
     assert(output.len <= ground_peek);
-    var writer: std.Io.Writer = .fixed(&room);
+    var writer: std.Io.Writer = .fixed(room[0..]);
     decompress.reader.streamExact(&writer, output.len) catch |err| return decompress.err orelse err;
     @memcpy(output, room[0..output.len]);
 }
@@ -1898,51 +2011,79 @@ const peek_maximum = 16;
 /// vanilla's three take about 900 bytes, and every kind there is 1,800.
 const ground_peek = 2048;
 
-/// How far every frame is decrypted before it is read: its length, the compressed length of its
-/// packet, and the start of the packet, as far as `peek_maximum` takes. A frame no longer is read
-/// whole.
-const head_bytes = 5 + 5 + peek_maximum;
+/// How much of a frame a bot decrypts to read a packet's start: the compressed length of its
+/// packet, and as much of the packet as `peek_maximum` takes.
+const start_bytes = 5 + peek_maximum;
 
-test "the input decrypts in place on past the stretches passed by, and as the read is dropped" {
+test "frames read the same whole, however they arrive and however little of each is decrypted" {
+    const In = Protocol.play.toClient;
+    const allocator = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(2);
     const random = prng.random();
+    // What a server sends: packets only counted, keep alives answered, and chunks, some larger
+    // than the input holds.
+    var message: std.ArrayList(u8) = .empty;
+    defer message.deinit(allocator);
+    var moves: u64 = 0;
+    var alives: u64 = 0;
+    var chunks: u64 = 0;
+    for (0..3000) |index| {
+        var body: [9000]u8 = undefined;
+        random.bytes(&body);
+        const id: i32, const length: usize = switch (random.uintLessThan(u32, 40)) {
+            0 => .{ In.packetId(.map_chunk), random.intRangeAtMost(usize, 8, body.len) },
+            1...8 => .{ In.packetId(.keep_alive), 8 },
+            else => .{ In.packetId(.rel_entity_move), random.uintAtMost(usize, if (index % 50 == 0) 600 else 12) },
+        };
+        if (id == In.packetId(.map_chunk)) chunks += 1 else if (id == In.packetId(.keep_alive)) alives += 1 else moves += 1;
+        var header: [16]u8 = undefined;
+        // The compressed length, zero as no packet is, then the id.
+        header[0] = 0;
+        const id_len = putVarint(header[1..], @intCast(id));
+        var size: [5]u8 = undefined;
+        const size_len = putVarint(&size, @intCast(1 + id_len + length));
+        try message.appendSlice(allocator, size[0..size_len]);
+        try message.appendSlice(allocator, header[0 .. 1 + id_len]);
+        try message.appendSlice(allocator, body[0..length]);
+    }
     var secret: [16]u8 = undefined;
     random.bytes(&secret);
-    // A stream as the server sends it, encrypted from the first byte.
-    var message: [1 << 16]u8 = undefined;
-    random.bytes(&message);
-    var wire = message;
+    const wire = try allocator.dupe(u8, message.items);
+    defer allocator.free(wire);
     var server = java.Cipher.init(secret);
-    server.transform(.encrypt, &wire, &wire);
+    server.transform(.encrypt, wire, wire);
 
-    var input: [4096]u8 = undefined;
-    var output: [16]u8 = undefined;
-    var bot: Bot = .{ .index = 1, .input = &input, .output = &output, .random = .init(0) };
-    bot.receiving = java.Cipher.init(secret);
-    var sent: usize = 0;
-    var consumed: usize = 0;
-    while (consumed < wire.len) {
-        // A read of some of what the server sent, as the socket hands it over.
-        const arrived = @min(wire.len - sent, input.len - bot.filled, random.uintAtMost(usize, 1500));
-        @memcpy(input[bot.filled..][0..arrived], wire[sent..][0..arrived]);
-        bot.filled += arrived;
-        sent += arrived;
-        // Stretches decrypted and passed by in turn, some shorter than the cipher's register.
-        while (bot.decrypted_to < bot.filled) {
-            const to = @min(bot.filled, bot.decrypted_to + random.uintAtMost(usize, if (random.boolean()) 12 else 400));
-            if (random.boolean()) {
-                const from = bot.decrypted_to;
-                bot.decryptTo(&input, to);
-                try std.testing.expectEqualSlices(u8, message[consumed + from .. consumed + to], input[from..to]);
-            } else bot.skipTo(&input, to);
+    const overflow = try allocator.alloc(u8, overflow_capacity);
+    defer allocator.free(overflow);
+    const plain = try allocator.alloc(u8, overflow_capacity);
+    defer allocator.free(plain);
+    const input = try allocator.alloc(u8, cfb8.lead + 4096 + cfb8.slack);
+    defer allocator.free(input);
+    var swarm: Swarm = .{ .allocator = allocator, .config = .{ .port = 0, .kind = .idle, .terrain = .flat, .join_interval_ns = 0 }, .address = undefined, .bots = &.{}, .workers = &.{} };
+    var worker: Worker = .{ .swarm = &swarm, .first = 0, .last = 0, .decoded = &.{}, .overflow = overflow, .plain = plain, .workspace = undefined, .ring_entries = 0, .completions = &.{}, .due = &.{}, .list = &.{} };
+    for ([_]bool{ false, true }) |encrypted| {
+        var output: [output_capacity]u8 = undefined;
+        var bot: Bot = .{ .index = 1, .input = input, .output = &output, .random = .init(0), .compressed = true, .threshold = 256 };
+        bot.phase.store(.play, .monotonic);
+        if (encrypted) {
+            bot.receiving = .init(secret);
+            input[0..cfb8.lead].* = secret;
         }
-        // Drop the start of the input as the receive loop does once it read it.
-        const start = random.uintAtMost(usize, bot.filled);
-        std.mem.copyForwards(u8, input[0 .. bot.filled - start], input[start..bot.filled]);
-        bot.filled -= start;
-        bot.decrypted_to -= start;
-        consumed += start;
-        if (sent == wire.len) consumed += bot.filled;
+        var at: usize = 0;
+        while (at < wire.len) {
+            const span = bot.receiveSpan(&worker).?;
+            const arrived = @min(wire.len - at, span.len, 1 + random.uintLessThan(usize, if (random.boolean()) 20 else 5000));
+            @memcpy(span[0..arrived], (if (encrypted) wire else message.items)[at..][0..arrived]);
+            at += arrived;
+            try bot.received(&worker, arrived);
+            bot.queued = 0;
+        }
+        try std.testing.expectEqual(cfb8.lead, bot.filled);
+        try std.testing.expectEqual(chunks, bot.counters.get(.chunks));
+        try std.testing.expectEqual(alives, bot.counters.get(.keepalives));
+        try std.testing.expectEqual(moves, bot.play[@intCast(In.packetId(.rel_entity_move))].count);
+        try std.testing.expectEqual(chunks + alives + moves, bot.counters.get(.packets_in));
+        try std.testing.expectEqual(@as(?u32, null), worker.overflow_owner);
     }
 }
 
@@ -1952,6 +2093,7 @@ test "a zlib stream's first bytes inflate from the start of it alone" {
     var prng: std.Random.DefaultPrng = .init(1);
     var data: [64 * 1024]u8 = undefined;
     var compressed: [80 * 1024]u8 = undefined;
+    var room: [ground_peek + 258]u8 = undefined;
     // Random bytes, a chunk's shape of a short header and long runs, and runs from the first byte.
     for (0..3) |pattern| {
         switch (pattern) {
@@ -1965,12 +2107,12 @@ test "a zlib stream's first bytes inflate from the start of it alone" {
         const stream = try encoder.encode(&data, &compressed);
         for ([_]usize{ 1, 9, peek_maximum }) |wanted| {
             var output: [peek_maximum]u8 = undefined;
-            try inflatePrefix(stream, output[0..wanted]);
+            try inflatePrefix(&room, stream, output[0..wanted]);
             try std.testing.expectEqualSlices(u8, data[0..wanted], output[0..wanted]);
         }
         // Too little of the stream fails rather than decoding something else.
         var output: [peek_maximum]u8 = undefined;
-        try std.testing.expect(std.meta.isError(inflatePrefix(stream[0..2], &output)));
+        try std.testing.expect(std.meta.isError(inflatePrefix(&room, stream[0..2], &output)));
     }
 }
 
