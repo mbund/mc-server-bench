@@ -83,9 +83,13 @@ const gap = 20;
 const width = 2 * margin + 2 * panel_width + gap;
 const header = 64;
 /// Inside a panel: room for the title above, the decade labels left, the player counts below and
-/// the server names right, which fit the longest name, 16 characters of 12 pixel monospace.
+/// the server names right, which fit a mark and the longest name, 16 characters of 12 pixel
+/// monospace.
 const plot_left = 52;
-const plot_right = 132;
+const plot_right = 164;
+/// From the plot's right edge: where a name's colored mark starts, and where its text starts.
+const mark_offset = 14;
+const name_offset = mark_offset + 22;
 const plot_top = 34;
 const plot_bottom = 40;
 const label_spacing = 13;
@@ -202,33 +206,89 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
     }
     try writer.writeByte('\n');
 
-    // Each server's name beside its last result, moved apart where names would overlap.
-    const Label = struct { server: Server, x: f64, y: f64 };
+    // The servers' names right of the plot, ranked by their last result, the highest on top, each
+    // as near its line's end as the ranking lets it be, with its color's mark before it.
+    const Label = struct { server: Server, value: f64, y: f64 };
     var labels: std.ArrayList(Label) = .empty;
     for (panel.series) |series| {
         var index = series.values.len;
         while (index > 0) : (index -= 1) if (plotted(series.values[index - 1])) |v| {
-            try labels.append(allocator, .{ .server = series.server, .x = column(index - 1, counts.len, left, right) + 8, .y = scale(v, range, top, bottom) + 4 });
+            try labels.append(allocator, .{ .server = series.server, .value = v, .y = scale(v, range, top, bottom) });
             break;
         };
     }
     std.mem.sort(Label, labels.items, {}, struct {
-        fn less(_: void, a: Label, b: Label) bool {
-            return a.y < b.y;
+        fn higher(_: void, a: Label, b: Label) bool {
+            return if (a.value != b.value) a.value > b.value else @intFromEnum(a.server) < @intFromEnum(b.server);
         }
-    }.less);
-    // Each name in turn, from the top, moves down past every name placed before it that it would
-    // overlap, or up where that would take it below the plot, and never above the plot.
-    for (labels.items, 0..) |*label, index| {
-        const placed = labels.items[0..index];
-        const wanted = label.y;
-        label.y = clear(placed, label.*, wanted, label_spacing);
-        if (label.y > bottom + 4) label.y = clear(placed, label.*, wanted, -label_spacing);
-        label.y = std.math.clamp(label.y, top + 4, bottom + 4);
+    }.higher);
+    const wanted = try allocator.alloc(f64, labels.items.len);
+    for (labels.items, wanted) |label, *height| height.* = label.y;
+    const placed = try allocator.alloc(f64, labels.items.len);
+    stack(wanted, top, bottom, label_spacing, placed);
+    for (labels.items, placed) |label, height| {
+        const color = colors[@intFromEnum(label.server)];
+        const swatch = right + mark_offset;
+        try writer.print("<line x1=\"{d:.1}\" y1=\"{d:.1}\" x2=\"{d:.1}\" y2=\"{d:.1}\" stroke=\"{s}\" stroke-width=\"2\"/><circle class=\"ring\" cx=\"{d:.1}\" cy=\"{d:.1}\" r=\"3.5\" fill=\"{s}\" stroke-width=\"1.5\"/>", .{ swatch, height, swatch + 16, height, color, swatch + 8, height, color });
+        try writer.print("<text class=\"t1\" x=\"{d:.1}\" y=\"{d:.1}\">{s}</text>\n", .{ right + name_offset, height + 4, @tagName(label.server) });
     }
-    for (labels.items) |label| {
-        try writer.print("<text class=\"t1\" x=\"{d:.1}\" y=\"{d:.1}\">{s}</text>\n", .{ label.x, label.y, @tagName(label.server) });
+}
+
+/// Heights for names in the order given, each at least `spacing` below the one before and all
+/// between `top` and `bottom`, as near the heights wanted as that leaves room for: a run of names
+/// that would overlap centers on where they want to be.
+fn stack(wanted: []const f64, top: f64, bottom: f64, spacing: f64, placed: []f64) void {
+    std.debug.assert(wanted.len == placed.len);
+    const count = wanted.len;
+    if (count == 0) return;
+    // With each name's spacing taken off its height, the heights may only rise. Names pool into
+    // runs, each at the mean of what its names want, merged while one sits higher than the next.
+    const Run = struct { start: usize, sum: f64, len: f64 };
+    var runs: [std.enums.values(Server).len]Run = undefined;
+    std.debug.assert(count <= runs.len);
+    var depth: usize = 0;
+    for (wanted, 0..) |y, index| {
+        runs[depth] = .{ .start = index, .sum = y - @as(f64, @floatFromInt(index)) * spacing, .len = 1 };
+        depth += 1;
+        while (depth > 1 and runs[depth - 2].sum / runs[depth - 2].len > runs[depth - 1].sum / runs[depth - 1].len) {
+            runs[depth - 2].sum += runs[depth - 1].sum;
+            runs[depth - 2].len += runs[depth - 1].len;
+            depth -= 1;
+        }
     }
+    // Each name at its run's mean, kept within the plot, the last no lower than its bottom.
+    const lowest = @max(top, bottom - @as(f64, @floatFromInt(count - 1)) * spacing);
+    for (runs[0..depth], 0..) |run, at| {
+        const end = if (at + 1 < depth) runs[at + 1].start else count;
+        const mean = std.math.clamp(run.sum / run.len, top, lowest);
+        for (placed[run.start..end], run.start..) |*y, index| y.* = mean + @as(f64, @floatFromInt(index)) * spacing;
+    }
+}
+
+test "names stay where they want to be when they have room" {
+    var placed: [3]f64 = undefined;
+    stack(&.{ 10, 50, 90 }, 0, 100, 13, &placed);
+    try std.testing.expectEqualSlices(f64, &.{ 10, 50, 90 }, &placed);
+}
+
+test "names that would overlap center on where they want to be, in their order" {
+    var placed: [3]f64 = undefined;
+    // All three want 50: the middle one keeps it, the others a step either side.
+    stack(&.{ 50, 50, 50 }, 0, 100, 13, &placed);
+    try std.testing.expectEqualSlices(f64, &.{ 37, 50, 63 }, &placed);
+    // One far above keeps its place while the two that crowd part around theirs.
+    stack(&.{ 5, 60, 62 }, 0, 100, 13, &placed);
+    try std.testing.expectEqualSlices(f64, &.{ 5, 54.5, 67.5 }, &placed);
+}
+
+test "names stay within the plot, as many as there are servers" {
+    var placed: [std.enums.values(Server).len]f64 = undefined;
+    const wanted: [placed.len]f64 = @splat(100);
+    stack(&wanted, 0, 100, 13, &placed);
+    try std.testing.expectEqual(@as(f64, 100), placed[placed.len - 1]);
+    for (placed[1..], placed[0 .. placed.len - 1]) |after, before| try std.testing.expectEqual(@as(f64, 13), after - before);
+    stack(&.{ -40, -30 }, 0, 100, 13, placed[0..2]);
+    try std.testing.expectEqualSlices(f64, &.{ 0, 13 }, placed[0..2]);
 }
 
 /// Where values sit on a panel: from the power of `base` at `low` to the one at `high` on a log
@@ -339,33 +399,6 @@ test "a limit beyond every result still lies within a log range" {
     try std.testing.expect(range.fraction(250) <= 1 and range.fraction(0.3) >= 0);
     try std.testing.expectEqual(@as(f64, 0.1), range.low);
     try std.testing.expectEqual(@as(f64, 1000), range.high);
-}
-
-/// Where a name nearest `wanted` stops overlapping every name placed, moving a line at a time
-/// down for a positive step or up for a negative one. Names overlap where their text would.
-fn clear(placed: anytype, label: anytype, wanted: f64, step: f64) f64 {
-    // A height that is not finite never stops overlapping, and would move forever.
-    std.debug.assert(std.math.isFinite(wanted) and step != 0);
-    var y = wanted;
-    var moved = true;
-    while (moved) {
-        moved = false;
-        for (placed) |other| {
-            const apart_x = label.x >= other.x + nameWidth(other.server) or other.x >= label.x + nameWidth(label.server);
-            if (apart_x or @abs(other.y - y) >= @abs(step)) continue;
-            // A name a step from another can measure a hair under a step apart, which moves it
-            // to where it already is. That is no move, or it would loop forever.
-            const next = other.y + step;
-            if (next == y) continue;
-            y = next;
-            moved = true;
-        }
-    }
-    return y;
-}
-
-fn nameWidth(server: Server) f64 {
-    return @as(f64, @floatFromInt(@tagName(server).len)) * digit_width + 4;
 }
 
 /// Width of one character of 12 pixel monospace, and the space kept between two count labels.
@@ -587,17 +620,4 @@ test "values a log scale cannot show are left out" {
     try std.testing.expectEqual(@as(?f64, null), plotted(-1));
     try std.testing.expectEqual(@as(?f64, null), plotted(std.math.inf(f64)));
     try std.testing.expectEqual(@as(?f64, null), plotted(null));
-}
-
-test "a name exactly a step below another settles there" {
-    const Placed = struct { server: Server, x: f64, y: f64 };
-    // As a report met them: the label a step below vanilla measures 12.9999 from it.
-    const placed = [_]Placed{
-        .{ .server = .paper, .x = 224, .y = 462.39046183929696 },
-        .{ .server = .pumpkin, .x = 298, .y = 481.7895210772604 },
-        .{ .server = .@"fabric-optimized", .x = 298, .y = 494.7895210772604 },
-        .{ .server = .vanilla, .x = 298, .y = 507.7895210772604 },
-    };
-    const label: Placed = .{ .server = .steel, .x = 298, .y = 482.49453581814566 };
-    try std.testing.expectEqual(@as(f64, 507.7895210772604 + 13), clear(&placed, label, label.y, 13));
 }
