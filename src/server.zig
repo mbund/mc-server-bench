@@ -1,5 +1,5 @@
 //! Starting, driving and stopping each server the same way: a fresh directory, the same world
-//! and settings, pinned to the same CPUs, with its output kept and its tick reports read.
+//! and settings, pinned to the same CPUs, with its output kept and its console's answers read.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -8,7 +8,8 @@ const config = @import("config.zig");
 const process = @import("process.zig");
 const farm = @import("farm.zig");
 const items = @import("items.zig");
-const session = @import("session_server.zig");
+const tnt = @import("tnt.zig");
+const bot = @import("bot.zig");
 
 pub const Kind = enum {
     vanilla,
@@ -22,6 +23,9 @@ pub const Kind = enum {
     /// Fabric with the mods servers commonly run for performance: FerriteCore for memory, Lithium
     /// for game logic, ScalableLux for light and Krypton for networking.
     @"fabric-optimized",
+    /// Soulshale, its release build, with the profile it starts with, Paper's defaults. Last, so
+    /// the others keep their colors in charts.
+    soulshale,
 
     pub fn isPaper(kind: Kind) bool {
         return kind == .paper or kind == .folia;
@@ -31,10 +35,17 @@ pub const Kind = enum {
         return kind != .@"lightning-rod";
     }
 
-    /// Whether the server answers vanilla's `tick query` on its console. SteelMC does with the
-    /// patch setup.sh applies, which lets it read commands from a pipe.
-    pub fn queriesTicks(kind: Kind) bool {
-        return kind != .@"lightning-rod";
+    /// The one thread a server runs its ticks on, by name, whose CPU time crosschecks the tick
+    /// times it reports. Folia ticks regions on threads of their own, and SteelMC splits its tick
+    /// between its world's thread and its main worker, so neither has one.
+    pub fn tickThread(kind: Kind) ?[]const u8 {
+        return switch (kind) {
+            .vanilla, .paper, .@"fabric-optimized" => "Server thread",
+            .@"lightning-rod" => "lightning_rod",
+            .pumpkin => "Simulation",
+            .soulshale => "World minecraft",
+            .folia, .steel => null,
+        };
     }
 
     /// Whether the server can run ticks back to back, as vanilla's `tick sprint` does. Folia,
@@ -46,7 +57,7 @@ pub const Kind = enum {
     /// Everything a server stores for its worlds, relative to the server's directory.
     pub fn worldPaths(kind: Kind) []const []const u8 {
         return switch (kind) {
-            .vanilla, .pumpkin, .paper, .folia, .@"fabric-optimized" => &.{"world"},
+            .vanilla, .pumpkin, .soulshale, .paper, .folia, .@"fabric-optimized" => &.{"world"},
             // Lightning Rod keeps its chunk cache and write ahead log beside the world.
             .@"lightning-rod" => &.{ "world", "world.cache", "world.wal" },
             .steel => &.{"saves"},
@@ -59,10 +70,11 @@ pub const Kind = enum {
 /// records beside the build, as CI runs them where the source is not checked out.
 pub fn version(kind: Kind, allocator: std.mem.Allocator, io: std.Io, root: []const u8) ![]const u8 {
     switch (kind) {
-        .vanilla => return "26.2",
-        .paper => return "26.2 build 135",
-        .folia => return "26.2 build 7",
-        .@"fabric-optimized" => return "26.2, Fabric Loader 0.20.1, FerriteCore 9.0.0, Lithium 0.25.3, ScalableLux 0.3.0-alpha.0.3, Krypton 0.3.1",
+        .vanilla => return config.minecraft,
+        .paper => return config.minecraft ++ " build 277",
+        .folia => return config.minecraft ++ " build 31",
+        .@"fabric-optimized" => return config.minecraft ++ ", Fabric Loader 0.20.1, FerriteCore 9.0.0, Lithium 0.26.6, ScalableLux 0.3.0-alpha.0.7, Krypton 0.3.2",
+        .soulshale => return "0.1.0-beta.25+mc26.3",
         .@"lightning-rod", .pumpkin, .steel => {},
     }
     const path = try std.fmt.allocPrint(allocator, "{s}/servers/build/versions/{s}", .{ root, @tagName(kind) });
@@ -127,12 +139,12 @@ pub const terrain_seed = "8675309";
 
 /// The settings that decide what a server generates on a terrain, which it is given both while
 /// generating the world and while running on it: vanilla's world properties, which Paper and Fabric
-/// read alike, or SteelMC's worlds file. `bench recipe` prints them, and CI keys each cached world
+/// read alike, as Soulshale does, or SteelMC's worlds file. `bench recipe` prints them, and CI keys each cached world
 /// on them, so a world is generated again only when they change.
 pub fn worldSettings(allocator: std.mem.Allocator, kind: Kind, terrain: Terrain) ![]const u8 {
     const flat = terrain.isFlat();
     switch (kind) {
-        .vanilla, .paper, .folia, .@"fabric-optimized" => {
+        .vanilla, .paper, .folia, .@"fabric-optimized", .soulshale => {
             if (!flat) return std.fmt.allocPrint(allocator, "level-seed={s}\n", .{terrain_seed});
             var escaped: std.ArrayList(u8) = .empty;
             for (flat_layers_json) |byte| {
@@ -159,7 +171,7 @@ pub fn worldSettings(allocator: std.mem.Allocator, kind: Kind, terrain: Terrain)
                 \\save_path = "saves"
                 \\seed = "{s}"
                 \\default_gamemode = "creative"
-                \\difficulty = "normal"
+                \\difficulty = "easy"
                 \\
                 \\[storage]
                 \\type = "steel:disk"
@@ -186,19 +198,19 @@ pub const Options = struct {
     /// A fresh directory the server runs in.
     directory: []const u8,
     players: usize,
-    /// Cows the scenario summons, which Lightning Rod spawns itself.
+    /// Cows the scenario summons, which Lightning Rod sets entity memory aside for.
     cows: usize = 0,
     cpus: []const u8,
-    /// Where Lightning Rod writes its tick samples, off the disk being measured.
-    metrics: []const u8,
     terrain: Terrain = .flat,
     /// Generating the world to pregenerate it, rather than starting from it.
     generating: bool = false,
-    /// Whether sessions are encrypted.
-    encryption: bool = true,
+    /// The heap a Java server may grow to, in MB, in place of its share of the machine, for a
+    /// machine shared with other work.
+    java_heap_mb: ?u64 = null,
 };
 
-/// A tick report, as vanilla's `tick query` prints it.
+/// A tick report, as vanilla's `tick query` prints it: over the last 100 ticks, the mean wall time
+/// from a tick's start to its end and its percentiles.
 pub const TickReport = struct {
     at_ns: u64,
     mean_ms: f64,
@@ -216,20 +228,16 @@ pub const Server = struct {
     pid: linux.pid_t,
     log: std.Io.File,
     reader: ?std.Thread = null,
+    exited: std.atomic.Value(bool) = .init(false),
     mutex: std.atomic.Mutex = .unlocked,
+    /// The tick reports the console answered, with when each came.
     reports: [4096]TickReport = undefined,
     report_count: usize = 0,
     /// The mean of a report seen before its percentiles came.
     pending_mean: ?f64 = null,
     /// Folia's health report began, and its busiest region's line is still to come.
     health_pending: bool = false,
-    exited: std.atomic.Value(bool) = .init(false),
-    /// What Lightning Rod's teleports file holds, one line a request.
-    teleports: std.ArrayList(u8) = .empty,
-    /// Fills and summons the console confirmed, and the game time it last reported and how many
-    /// times it did, for the warp scenario.
-    fills: std.atomic.Value(u32) = .init(0),
-    summons: std.atomic.Value(u32) = .init(0),
+    /// The game time the console last answered, and how many times it did.
     game_time: std.atomic.Value(u64) = .init(0),
     game_times: std.atomic.Value(u32) = .init(0),
 
@@ -262,120 +270,87 @@ pub const Server = struct {
         try stdin.writeStreamingAll(self.io, "\n");
     }
 
-    /// Settings only a console sets, sent once the server is ready and before anyone joins.
+    /// Settings only a console sets, sent once the server is ready and before anyone joins, the
+    /// same lines to every server. A server without a rule takes none of it: Lightning Rod and
+    /// SteelMC have no natural spawning, no spawn radius and no locator bar, and Pumpkin no
+    /// locator bar.
     pub fn configure(self: *Server) !void {
-        switch (self.options.kind) {
-            .vanilla, .pumpkin, .paper, .folia, .@"fabric-optimized" => {
-                // No natural spawning on any server, so mobs come only from scenarios.
-                try self.console("gamerule spawn_mobs false");
-                // Everyone spawns on the same block, as on the servers without a spawn radius.
-                try self.console("gamerule respawn_radius 0");
-            },
-            .@"lightning-rod", .steel => {},
-        }
-        // No locator bar, which Lightning Rod, Pumpkin and SteelMC do not have and Folia turns
-        // off: its waypoints were most of what the servers that have it sent players in sight
-        // of each other.
-        switch (self.options.kind) {
-            .vanilla, .paper, .folia, .@"fabric-optimized" => try self.console("gamerule locator_bar false"),
-            .@"lightning-rod", .pumpkin, .steel => {},
-        }
+        // No natural spawning, so mobs come only from scenarios.
+        try self.console("gamerule spawn_mobs false");
+        // Everyone spawns on the same block.
+        try self.console("gamerule respawn_radius 0");
+        // No locator bar: its waypoints were most of what the servers that have it sent players
+        // in sight of each other.
+        try self.console("gamerule locator_bar false");
     }
 
-    /// Summons the cows from `from` up to `to` around a player, through the console as an operator
-    /// would. Lightning Rod has no console: it reads the count from the cows file in its directory,
-    /// as config.cows_file describes, and spawns the same cows itself.
     /// Moves a player to a spot, as /tp does, which every server carries out once the player is in
     /// its world.
-    pub fn teleport(self: *Server, allocator: std.mem.Allocator, name: []const u8, at: [3]f64) !void {
+    pub fn teleport(self: *Server, name: []const u8, at: [3]f64) !void {
         var buffer: [128]u8 = undefined;
-        if (self.options.kind == .@"lightning-rod") {
-            try self.teleports.print(allocator, "{s} {d:.2} {d:.2} {d:.2}\n", .{ name, at[0], at[1], at[2] });
-            const path = try std.fs.path.join(allocator, &.{ self.options.directory, config.teleports_file });
-            const pending = try std.fmt.allocPrint(allocator, "{s}.new", .{path});
-            // Written whole and renamed, so the server never reads half a line.
-            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = pending, .data = self.teleports.items });
-            try std.Io.Dir.rename(std.Io.Dir.cwd(), pending, std.Io.Dir.cwd(), path, self.io);
-            return;
-        }
         try self.console(try std.fmt.bufPrint(&buffer, "tp {s} {d:.2} {d:.2} {d:.2}", .{ name, at[0], at[1], at[2] }));
     }
 
     /// Builds the warp scenario's farm and summons its cows, force loading its chunks first, and
-    /// returns once the server confirmed every block and cow. Lightning Rod's plugin builds the
-    /// same farm from the request file.
-    pub fn buildFarm(self: *Server, allocator: std.mem.Allocator) !void {
-        if (self.options.kind == .@"lightning-rod") {
-            try self.request(allocator, config.farm_file, "build\n");
-            try self.awaitFile(allocator, config.farm_built_file, 300);
-            return;
-        }
+    /// returns once the swarm's one bot, standing in the farm, saw every fill and every cow.
+    pub fn buildFarm(self: *Server, allocator: std.mem.Allocator, swarm: *bot.Swarm) !void {
         var buffer: [128]u8 = undefined;
         try self.console(try std.fmt.bufPrint(&buffer, "forceload add {d} {d} {d} {d}", .{ farm.block_min[0], farm.block_min[1], farm.block_max[0], farm.block_max[1] }));
-        const commands = try farm.commands(allocator);
-        // The first fill fails until the chunks load, so it repeats until one is confirmed.
-        const started = now();
-        while (self.fills.load(.acquire) == 0) {
-            if (now() - started > 300 * std.time.ns_per_s) return error.FarmNeverLoaded;
-            try self.console(commands[0]);
-            _ = try self.waitUntil(&self.fills, 1, 2);
-        }
-        const before = self.fills.load(.acquire);
-        for (commands[1..]) |line| try self.console(line);
-        if (!try self.waitUntil(&self.fills, before + @as(u32, @intCast(commands.len - 1)), 300)) return error.FarmNotBuilt;
+        if (!try self.build(swarm, try farm.fills(allocator), @splat(0), 300)) return error.FarmNotBuilt;
         for (0..farm.cows) |index| {
             const at = farm.cowPosition(index);
             try self.console(try std.fmt.bufPrint(&buffer, "summon minecraft:cow {d:.1} {d:.1} {d:.1}", .{ at[0], at[1], at[2] }));
         }
-        if (!try self.waitUntil(&self.summons, farm.cows, 300)) return error.CowsNotSummoned;
+        const started = now();
+        while (swarm.total(.cows_seen) < farm.cows) {
+            if (self.exited.load(.acquire)) return error.ServerExited;
+            if (now() - started > 300 * std.time.ns_per_s) return error.CowsNotSummoned;
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
     }
 
     /// Asks the server to run `ticks` back to back, as /tick sprint does, returning the game time
-    /// it starts from, which `warped` counts from.
-    pub fn startWarp(self: *Server, allocator: std.mem.Allocator, ticks: u64) !u64 {
-        if (self.options.kind == .@"lightning-rod") {
-            try self.request(allocator, config.warp_file, try std.fmt.allocPrint(allocator, "{d}\n", .{ticks}));
-            return 0;
-        }
-        const from = try self.gameTime(30);
+    /// it answers right after, once it took the sprint, as a console carries out lines in order.
+    pub fn startWarp(self: *Server, ticks: u64) !u64 {
         var buffer: [64]u8 = undefined;
         try self.console(try std.fmt.bufPrint(&buffer, "tick sprint {d}", .{ticks}));
-        return from;
+        return self.gameTime(30);
     }
 
-    /// Whether the game time reached `ticks` past `from`, asking for it on the console and waiting
-    /// at most a moment for the answer, or for Lightning Rod whether its plugin said so.
-    pub fn warped(self: *Server, allocator: std.mem.Allocator, from: u64, ticks: u64) !bool {
-        if (self.options.kind == .@"lightning-rod") {
-            const path = try std.fs.path.join(allocator, &.{ self.options.directory, config.warped_file });
-            std.Io.Dir.cwd().access(self.io, path, .{}) catch return false;
-            return true;
-        }
-        return try self.gameTime(5) >= from + ticks;
-    }
-
-    /// The ticks the warp ran: the game time past `from`, or what Lightning Rod's plugin wrote.
-    pub fn warpTime(self: *Server, allocator: std.mem.Allocator, from: u64) !u64 {
-        if (self.options.kind == .@"lightning-rod") {
-            var buffer: [32]u8 = undefined;
-            const text = try std.Io.Dir.cwd().readFile(self.io, try std.fs.path.join(allocator, &.{ self.options.directory, config.warped_file }), &buffer);
-            return std.fmt.parseInt(u64, std.mem.trim(u8, text, " \n"), 10);
-        }
-        return try self.gameTime(30) - from;
-    }
-
-    /// The game time, as `time query gametime` answers.
-    fn gameTime(self: *Server, limit_s: u64) !u64 {
+    /// The game time, as `time query gametime` answers, which every server is asked alike.
+    pub fn gameTime(self: *Server, limit_s: u64) !u64 {
         const seen = self.game_times.load(.acquire);
         try self.console("time query gametime");
-        if (!try self.waitUntil(&self.game_times, seen + 1, limit_s)) return error.NoGameTime;
+        const started = now();
+        while (self.game_times.load(.acquire) < seen + 1) {
+            if (self.exited.load(.acquire)) return error.ServerExited;
+            if (now() - started > limit_s * std.time.ns_per_s) return error.NoGameTime;
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
         return self.game_time.load(.acquire);
     }
 
-    /// Waits for a count to reach `target`, polling briefly, reporting whether it did in time.
-    fn waitUntil(self: *Server, counter: *std.atomic.Value(u32), target: u32, limit_s: u64) !bool {
+    /// Sets `fills` in order, offset by `base`, each once the swarm's bots saw the one before it
+    /// set, as not every server carries out console lines in order (Folia runs them on its
+    /// regions' threads). Reports whether the bots saw every one within `limit_s` each.
+    fn build(self: *Server, swarm: *bot.Swarm, fills: []const config.Fill, base: [3]i32, limit_s: u64) !bool {
+        var buffer: [192]u8 = undefined;
+        swarm.watches.clear();
+        for (fills) |fill| {
+            const from: [3]i32 = .{ base[0] + fill.from[0], base[1] + fill.from[1], base[2] + fill.from[2] };
+            const to: [3]i32 = .{ base[0] + fill.to[0], base[1] + fill.to[1], base[2] + fill.to[2] };
+            try swarm.watches.fill(from, to, fill.block);
+            try self.console(try fillCommand(&buffer, from, to, fill.block));
+            if (!try self.waitFor(swarm, limit_s)) return false;
+        }
+        return true;
+    }
+
+    /// Waits for the swarm's bots to see every block it watches set, reporting whether they did
+    /// in time.
+    fn waitFor(self: *Server, swarm: *bot.Swarm, limit_s: u64) !bool {
         const started = now();
-        while (counter.load(.acquire) < target) {
+        while (!swarm.watches.done()) {
             if (self.exited.load(.acquire)) return error.ServerExited;
             if (now() - started > limit_s * std.time.ns_per_s) return false;
             try self.io.sleep(.fromMilliseconds(5), .awake);
@@ -383,36 +358,9 @@ pub const Server = struct {
         return true;
     }
 
-    /// Writes a request file for Lightning Rod's plugins, whole and renamed, so it never reads
-    /// half of one.
-    fn request(self: *Server, allocator: std.mem.Allocator, name: []const u8, data: []const u8) !void {
-        const path = try std.fs.path.join(allocator, &.{ self.options.directory, name });
-        const pending = try std.fmt.allocPrint(allocator, "{s}.new", .{path});
-        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = pending, .data = data });
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), pending, std.Io.Dir.cwd(), path, self.io);
-    }
-
-    /// Waits for a file Lightning Rod's plugin writes when it is done.
-    fn awaitFile(self: *Server, allocator: std.mem.Allocator, name: []const u8, limit_s: u64) !void {
-        const path = try std.fs.path.join(allocator, &.{ self.options.directory, name });
-        const started = now();
-        while (true) {
-            if (std.Io.Dir.cwd().access(self.io, path, .{})) |_| return else |_| {}
-            if (self.exited.load(.acquire)) return error.ServerExited;
-            if (now() - started > limit_s * std.time.ns_per_s) return error.PluginNeverAnswered;
-            try self.io.sleep(.fromMilliseconds(50), .awake);
-        }
-    }
-
-    pub fn summonCows(self: *Server, allocator: std.mem.Allocator, from: usize, to: usize, centre: [3]f64) !void {
-        if (self.options.kind == .@"lightning-rod") {
-            const path = try std.fs.path.join(allocator, &.{ self.options.directory, config.cows_file });
-            const pending = try std.fmt.allocPrint(allocator, "{s}.new", .{path});
-            // Written whole and renamed, so the server never reads half a count.
-            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = pending, .data = try std.fmt.allocPrint(allocator, "{d}\n", .{to}) });
-            try std.Io.Dir.rename(std.Io.Dir.cwd(), pending, std.Io.Dir.cwd(), path, self.io);
-            return;
-        }
+    /// Summons the cows from `from` up to `to` around a player, through the console as an operator
+    /// would.
+    pub fn summonCows(self: *Server, from: usize, to: usize, centre: [3]f64) !void {
         var buffer: [128]u8 = undefined;
         for (from..to) |index| {
             const at = config.cowPosition(index, centre);
@@ -421,60 +369,39 @@ pub const Server = struct {
     }
 
     /// Builds the item-loop scenario's loop beside the player standing at `centre`, returning once
-    /// the server confirmed every fill. Lightning Rod's plugin builds the same loop as it summons
-    /// the loop's first items.
-    pub fn buildLoop(self: *Server, centre: [3]f64) !void {
-        if (self.options.kind == .@"lightning-rod") return;
-        const base = items.loopBase(centre);
-        var buffer: [192]u8 = undefined;
-        const before = self.fills.load(.acquire);
-        for (items.loop_fills) |fill| {
-            const from: [3]i32 = .{ base[0] + fill.from[0], base[1] + fill.from[1], base[2] + fill.from[2] };
-            const to: [3]i32 = .{ base[0] + fill.to[0], base[1] + fill.to[1], base[2] + fill.to[2] };
-            // A single block is set, as Pumpkin's fill writes blocks without placing them, which
-            // leaves its water still.
-            try self.console(try if (std.meta.eql(from, to))
-                std.fmt.bufPrint(&buffer, "setblock {d} {d} {d} {s}", .{ from[0], from[1], from[2], fill.block })
-            else
-                std.fmt.bufPrint(&buffer, "fill {d} {d} {d} {d} {d} {d} {s}", .{ from[0], from[1], from[2], to[0], to[1], to[2], fill.block }));
-        }
-        if (!try self.waitUntil(&self.fills, before + @as(u32, items.loop_fills.len), 60)) return error.LoopNotBuilt;
+    /// the swarm's bots saw every fill.
+    pub fn buildLoop(self: *Server, swarm: *bot.Swarm, centre: [3]f64) !void {
+        if (!try self.build(swarm, &items.loop_fills, items.loopBase(centre), 60)) return error.LoopNotBuilt;
     }
 
     /// Summons items `from` up to `to` of an item scenario: lying on the ground around the player
-    /// standing at `centre`, or in the loop beside them. Lightning Rod's plugin summons the same
-    /// items from the request file, which says how many there are.
-    pub fn summonItems(self: *Server, allocator: std.mem.Allocator, loop: bool, from: usize, to: usize, centre: [3]f64) !void {
-        if (self.options.kind == .@"lightning-rod") {
-            return self.request(allocator, config.items_file, try std.fmt.allocPrint(allocator, "{s} {d}\n", .{ if (loop) "loop" else "ground", to }));
-        }
-        const syntax: items.Syntax = if (self.options.kind == .steel) .steel else .nbt;
+    /// standing at `centre`, or in the loop beside them.
+    pub fn summonItems(self: *Server, loop: bool, from: usize, to: usize, centre: [3]f64) !void {
         const base = items.loopBase(centre);
         var buffer: [256]u8 = undefined;
         for (from..to) |index| try self.console(try if (loop)
-            items.summon(&buffer, syntax, items.loopPosition(index, base), items.loop_kind, items.loop_age, items.loop_pickup_delay)
+            items.summon(&buffer, items.loopPosition(index, base), items.loop_kind, items.loop_age, items.loop_pickup_delay)
         else
-            items.summon(&buffer, syntax, items.groundPosition(index, centre), items.groundKind(index), items.ground_age, 0));
+            items.summon(&buffer, items.groundPosition(index, centre), items.groundKind(index), items.ground_age, 0));
     }
 
-    /// Asks for a tick report, which arrives in the log a moment later.
-    pub fn queryTicks(self: *Server) !void {
-        // Folia ticks each region on its own thread and has no tick query, but reports how each
-        // region ticks.
-        if (self.options.kind == .folia) return self.console("tps");
-        if (self.options.kind.queriesTicks()) try self.console("tick query");
+    /// Builds a TNT scenario's box beside the player standing at `centre`, for `count` TNT,
+    /// returning once the swarm's bots saw its fills.
+    pub fn buildTnt(self: *Server, swarm: *bot.Swarm, load: tnt.Load, count: usize, centre: [3]f64) !void {
+        if (!try self.build(swarm, &tnt.boxFills(load, count, centre), @splat(0), 60)) return error.TntBoxNotBuilt;
     }
 
-    pub fn tickReports(self: *Server, from_ns: u64, to_ns: u64, into: []TickReport) usize {
-        lock(&self.mutex);
-        defer self.mutex.unlock();
-        var count: usize = 0;
-        for (self.reports[0..self.report_count]) |report| {
-            if (report.at_ns < from_ns or report.at_ns > to_ns or count == into.len) continue;
-            into[count] = report;
-            count += 1;
+    /// A period's TNT, through the console: a second's summoned into the water, or the cube filled
+    /// again and lit.
+    pub fn feedTnt(self: *Server, load: tnt.Load, count: usize, centre: [3]f64) !void {
+        var buffer: [192]u8 = undefined;
+        switch (load) {
+            .water => for (0..count) |index| try self.console(try tnt.summon(&buffer, tnt.waterPosition(index, centre))),
+            .chain => {
+                for (tnt.cubeFills(count, centre)) |maybe| if (maybe) |each| try self.console(try fillCommand(&buffer, each.from, each.to, each.block));
+                try self.console(try tnt.summon(&buffer, tnt.lightPosition(count, centre)));
+            },
         }
-        return count;
     }
 
     pub const Ending = struct { clean: bool, seconds: f64 };
@@ -485,6 +412,12 @@ pub const Server = struct {
         const started = now();
         if (self.options.kind.stopsFromConsole()) {
             self.console("stop") catch {};
+            // The console ends there, as when its operator walks away. SteelMC waits for its
+            // console reader before it exits, which waits for a line or the end of the pipe.
+            if (self.child.stdin) |stdin| {
+                stdin.close(self.io);
+                self.child.stdin = null;
+            }
         } else {
             _ = linux.kill(self.pid, .INT);
         }
@@ -525,14 +458,28 @@ pub const Server = struct {
         self.exited.store(true, .release);
     }
 
-    /// Reads vanilla's tick query lines: "Average time per tick: 0.2ms" and then
-    /// "Percentiles: P50: 0.2ms P95: 0.2ms P99: 2.1ms".
+    /// Asks for a tick report, which arrives in the log a moment later: `tick query`, which every
+    /// server answers as vanilla does but Folia, which has no tick command and answers `tps` with
+    /// how each region ticks. The bench asks every server alike, at the same rate.
+    pub fn queryTicks(self: *Server) !void {
+        try self.console(if (self.options.kind == .folia) "tps" else "tick query");
+    }
+
+    pub fn tickReports(self: *Server, from_ns: u64, to_ns: u64, into: []TickReport) usize {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        var count: usize = 0;
+        for (self.reports[0..self.report_count]) |report| {
+            if (report.at_ns < from_ns or report.at_ns > to_ns or count == into.len) continue;
+            into[count] = report;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Reads the console's answers the bench waits for: the game time and tick reports.
     fn parse(self: *Server, line: []const u8) void {
-        // Vanilla answers a fill "Successfully filled 30 block(s)", Pumpkin "30 blocks filled",
-        // and a setblock "Changed the block at 1, 2, 3" and "Block placed".
-        if (std.mem.indexOf(u8, line, "Successfully filled") != null or std.mem.indexOf(u8, line, " blocks filled") != null or std.mem.indexOf(u8, line, "Changed the block at") != null or std.mem.indexOf(u8, line, "Block placed") != null) _ = self.fills.fetchAdd(1, .release);
-        if (std.mem.indexOf(u8, line, "Summoned new") != null) _ = self.summons.fetchAdd(1, .release);
-        // 26.2 answers "The game time is 1185 tick(s)", older releases "The time is 1185".
+        // Releases since 26.2 answer "The game time is 1185 tick(s)", older ones "The time is 1185".
         if (number(line, "The game time is ") orelse number(line, "The time is ")) |time| {
             self.game_time.store(@intFromFloat(time), .release);
             _ = self.game_times.fetchAdd(1, .release);
@@ -549,13 +496,11 @@ pub const Server = struct {
         if (self.health_pending and std.mem.indexOf(u8, line, "% util at") != null and std.mem.indexOf(u8, line, " MSPT at") != null) {
             const mspt = number(line, "util at ") orelse return;
             self.health_pending = false;
-            lock(&self.mutex);
-            defer self.mutex.unlock();
-            if (self.report_count == self.reports.len) return;
-            self.reports[self.report_count] = .{ .at_ns = now(), .mean_ms = mspt, .p50_ms = 0, .p95_ms = 0, .p99_ms = 0, .percentiles = false };
-            self.report_count += 1;
+            self.addReport(.{ .at_ns = now(), .mean_ms = mspt, .p50_ms = 0, .p95_ms = 0, .p99_ms = 0, .percentiles = false });
             return;
         }
+        // Vanilla answers `tick query` with "Average time per tick: 1.5ms (Target: 50.0ms)" and then
+        // "Percentiles: P50: 1.2ms P95: 2.0ms P99: 3.1ms. Sample: 100".
         if (number(line, "Average time per tick: ")) |mean| {
             self.pending_mean = mean;
             return;
@@ -565,10 +510,14 @@ pub const Server = struct {
         const p99 = number(line, "P99: ") orelse return;
         const mean = self.pending_mean orelse return;
         self.pending_mean = null;
+        self.addReport(.{ .at_ns = now(), .mean_ms = mean, .p50_ms = p50, .p95_ms = p95, .p99_ms = p99 });
+    }
+
+    fn addReport(self: *Server, report: TickReport) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
         if (self.report_count == self.reports.len) return;
-        self.reports[self.report_count] = .{ .at_ns = now(), .mean_ms = mean, .p50_ms = p50, .p95_ms = p95, .p99_ms = p99 };
+        self.reports[self.report_count] = report;
         self.report_count += 1;
     }
 };
@@ -593,8 +542,9 @@ fn number(line: []const u8, label: []const u8) ?f64 {
 /// the JVM's own memory, the system and the bots, as a machine given to one server would run it.
 /// The native servers have no such limit and may use all of it, so a smaller heap would end the
 /// Java servers' ramps where the bench set it rather than where they give out. It starts small and
-/// grows, so their memory measures what they use.
-fn javaHeap(allocator: std.mem.Allocator) ![]const u8 {
+/// grows, so their memory measures what they use. A heap given in MB takes its place.
+fn javaHeap(allocator: std.mem.Allocator, given_mb: ?u64) ![]const u8 {
+    if (given_mb) |mb| return std.fmt.allocPrint(allocator, "-Xmx{d}m", .{mb});
     const memory: f64 = @floatFromInt(try process.memoryMb());
     return std.fmt.allocPrint(allocator, "-Xmx{d}m", .{@as(u64, @intFromFloat(memory * config.java_heap_share))});
 }
@@ -607,36 +557,39 @@ const folia_headroom = 8;
 
 fn command(allocator: std.mem.Allocator, options: Options) ![]const []const u8 {
     const root = options.root;
-    const heap = try javaHeap(allocator);
+    const heap = try javaHeap(allocator, options.java_heap_mb);
     return switch (options.kind) {
         .vanilla => try allocator.dupe([]const u8, &.{
-            "java", heap, session.java_properties[0], session.java_properties[1], session.java_properties[2], try std.fmt.allocPrint(allocator, "-DbundlerRepoDir={s}/servers/vanilla/bundle", .{root}), "-jar", try std.fs.path.join(allocator, &.{ root, "servers/vanilla/server.jar" }), "--nogui",
+            "java", heap, try std.fmt.allocPrint(allocator, "-DbundlerRepoDir={s}/servers/vanilla/bundle", .{root}), "-jar", try std.fs.path.join(allocator, &.{ root, "servers/vanilla/server.jar" }), "--nogui",
         }),
         // Configured in code with the bench's settings, and takes the room for players and the cows
         // to spawn.
-        .@"lightning-rod" => try allocator.dupe([]const u8, &.{ try std.fs.path.join(allocator, &.{ root, "servers/build/lightning-rod/bin/lightning_rod" }), try std.fmt.allocPrint(allocator, "{d}", .{config.maxPlayers(options.players)}), try std.fmt.allocPrint(allocator, "{d}", .{options.cows}), if (options.encryption) "encrypted" else "plain" }),
+        .@"lightning-rod" => try allocator.dupe([]const u8, &.{ try std.fs.path.join(allocator, &.{ root, "servers/build/lightning-rod/bin/lightning_rod" }), try std.fmt.allocPrint(allocator, "{d}", .{config.maxPlayers(options.players)}), try std.fmt.allocPrint(allocator, "{d}", .{options.cows}) }),
         // Vanilla's jar unpacks where the vanilla runs unpack it, and the launcher finds its
         // libraries beside itself.
         .@"fabric-optimized" => try allocator.dupe([]const u8, &.{
-            "java", heap, session.java_properties[0], session.java_properties[1], session.java_properties[2], try std.fmt.allocPrint(allocator, "-DbundlerRepoDir={s}/servers/vanilla/bundle", .{root}), "-jar", try std.fs.path.join(allocator, &.{ root, "servers/fabric/fabric-server-launch.jar" }), "--nogui",
+            "java", heap, try std.fmt.allocPrint(allocator, "-DbundlerRepoDir={s}/servers/vanilla/bundle", .{root}), "-jar", try std.fs.path.join(allocator, &.{ root, "servers/fabric/fabric-server-launch.jar" }), "--nogui",
         }),
         // Paper converts the vanilla world it is given at every start, quickly, but first waits 30
         // seconds for its owner to stop it and make a backup, which a measured startup would count.
         .paper => try allocator.dupe([]const u8, &.{
-            "java", heap, session.java_properties[0], session.java_properties[1], session.java_properties[2], "-Dpaper.disableMigrationDelay=true", "-jar", try std.fs.path.join(allocator, &.{ root, "servers/paper/paper.jar" }), "--nogui",
+            "java", heap, "-Dpaper.disableMigrationDelay=true", "-jar", try std.fs.path.join(allocator, &.{ root, "servers/paper/paper.jar" }), "--nogui",
         }),
         .folia => try allocator.dupe([]const u8, &.{
-            "java", heap, session.java_properties[0], session.java_properties[1], session.java_properties[2], "-Dpaper.disableMigrationDelay=true", "-jar", try std.fs.path.join(allocator, &.{ root, "servers/folia/folia.jar" }), "--nogui",
+            "java", heap, "-Dpaper.disableMigrationDelay=true", "-jar", try std.fs.path.join(allocator, &.{ root, "servers/folia/folia.jar" }), "--nogui",
         }),
         .pumpkin => try allocator.dupe([]const u8, &.{try std.fs.path.join(allocator, &.{ root, "servers/pumpkin/target/release/pumpkin" })}),
         .steel => try allocator.dupe([]const u8, &.{try std.fs.path.join(allocator, &.{ root, "servers/steel/target/release/steel" })}),
+        .soulshale => try allocator.dupe([]const u8, &.{try std.fs.path.join(allocator, &.{ root, "servers/soulshale/soulshale-0.1.0-beta.25-mc26.3-linux-x86_64/soulshale" })}),
     };
 }
 
-/// Writes each server's settings: encrypted sessions without asking Mojang who players are,
-/// creative, the same view and simulation distance, no spawn protection, no pausing when empty and
-/// room for every bot. The world is a copy of the
-/// server's pregenerated one, unless it is generating it.
+/// Writes each server's settings: offline mode with no encryption, as Soulshale's release build
+/// asks Mojang who players are at an address no setting changes, so it can run no other way here
+/// without Mojang, and every server runs the way all of them can. Then creative, the same view
+/// and simulation distance, no spawn protection, no pausing when empty, no whitelist, which
+/// vanilla 26.3 turns on when it writes its settings, and room for every bot. The world is a
+/// copy of the server's pregenerated one, unless it is generating it.
 fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, options.directory);
@@ -648,29 +601,29 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     // Where vanilla's pregenerated world is, which every server reading vanilla worlds copies.
     const vanilla_world = try path(allocator, options.root, try path(allocator, try options.terrain.directory(allocator, "vanilla"), "world"));
     switch (options.kind) {
-        .vanilla, .paper, .folia, .@"fabric-optimized" => {
+        .vanilla, .paper, .folia, .@"fabric-optimized", .soulshale => {
             if (options.kind.isPaper()) try preparePaper(allocator, io, options);
             if (options.kind == .@"fabric-optimized") try prepareFabric(allocator, io, options);
+            if (options.kind == .soulshale) try prepareSoulshale(allocator, io, options);
             try cwd.writeFile(io, .{ .sub_path = try path(allocator, options.directory, "eula.txt"), .data = "eula=true\n" });
             const world = try worldSettings(allocator, options.kind, options.terrain);
             try cwd.writeFile(io, .{
                 .sub_path = try path(allocator, options.directory, "server.properties"),
                 .data = try std.fmt.allocPrint(allocator,
-                    \\online-mode={}
+                    \\online-mode=false
                     \\enforce-secure-profile=false
                     \\server-port={d}
                     \\gamemode=creative
+                    \\difficulty=easy
                     \\{s}spawn-protection=0
                     \\pause-when-empty-seconds=0
                     \\view-distance={d}
                     \\simulation-distance={d}
                     \\max-players={d}
                     \\allow-flight=true
+                    \\white-list=false
                     \\{s}
                 , .{
-                    // Vanilla encrypts only in online mode, checking players with the bench's session
-                    // server. Generating a world needs no players.
-                    options.encryption and !options.generating,
                     config.port,
                     world,
                     scenario.view_distance,
@@ -685,9 +638,6 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
             if (!options.generating) try copy(allocator, io, vanilla_world, try path(allocator, options.directory, "world"));
         },
         .@"lightning-rod" => {
-            try cwd.createDirPath(io, options.metrics);
-            // It exports tick samples to a fixed directory, which leads to memory off the disk measured.
-            try cwd.symLink(io, options.metrics, try path(allocator, options.directory, config.metrics), .{ .is_directory = true });
             // The import holds the world and the caches it prebuilt, as vanilla's region files
             // hold its light.
             try copy(allocator, io, try path(allocator, options.root, try path(allocator, try options.terrain.directory(allocator, "lightning-rod"), ".")), options.directory);
@@ -697,11 +647,12 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
             // out with its default.
             try cwd.writeFile(io, .{ .sub_path = try path(allocator, options.directory, "pumpkin.toml"), .data = try std.fmt.allocPrint(allocator,
                 \\default_gamemode = "Creative"
+                \\default_difficulty = "Easy"
                 \\seed = "{s}"
                 \\
                 \\[networking.java]
                 \\address = "0.0.0.0:{d}"
-                \\encryption = {}
+                \\encryption = false
                 \\online_mode = false
                 \\max_players = {d}
                 \\view_distance = {d}
@@ -710,7 +661,7 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
                 \\[networking.bedrock]
                 \\enabled = false
                 \\
-            , .{ terrain_seed, config.port, options.encryption, config.maxPlayers(options.players), scenario.view_distance, config.simulation_distance }) });
+            , .{ terrain_seed, config.port, config.maxPlayers(options.players), scenario.view_distance, config.simulation_distance }) });
             // Vanilla's world, whose generation settings also give Pumpkin its flat layers.
             try copy(allocator, io, vanilla_world, try path(allocator, options.directory, "world"));
         },
@@ -724,7 +675,7 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
             text = try setting(allocator, text, "view_distance", try std.fmt.allocPrint(allocator, "{d}", .{scenario.view_distance}));
             text = try setting(allocator, text, "simulation_distance", try std.fmt.allocPrint(allocator, "{d}", .{config.simulation_distance}));
             text = try setting(allocator, text, "online_mode", "false");
-            text = try setting(allocator, text, "encryption", if (options.encryption) "true" else "false");
+            text = try setting(allocator, text, "encryption", "false");
             text = try setting(allocator, text, "allow_flight", "true");
             text = try setting(allocator, text, "use_favicon", "false");
             text = try setting(allocator, text, "threshold", "256");
@@ -806,6 +757,75 @@ fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !voi
     });
 }
 
+/// Soulshale's own settings. The profile is the one a fresh install of 0.1.0-beta.25 starts with,
+/// `paper`, Paper's defaults, as its README and the settings file it writes on a first start name
+/// it. As with Paper, only what skips or changes the simulation, or what players are sent, goes
+/// back to vanilla's:
+/// - Entities beyond an activation range of a player tick inactive. A range of 0 keeps every
+///   kind active.
+/// - Entities are sent to players 96 blocks out, and players 128, short of vanilla's ranges, and
+///   while ticks run long their movement is sent less often.
+/// - A mob pushes at most 8 others a tick, where vanilla pushes every one it touches.
+/// - A chunk no one holds stays loaded 40 ticks, where vanilla keeps it 100.
+/// - Items lying still check their surroundings every 4 ticks, where vanilla checks every tick.
+/// - At most 100 primed TNT tick a tick, and the rest wait.
+/// - Under a long tick or much memory it sheds load and lowers players' view distance.
+/// It also lets 5 players a tick finish joining and 256 at once be logging in, where vanilla takes
+/// every one that came, so more than the bench ever brings at once may. The profile is named, as a
+/// settings file the server did not write itself and that names none starts with the vanilla
+/// profile instead. It asks GitHub for newer releases after it starts, which no other server here
+/// does, so it does not, and it finds vanilla's data in its cache folder, which setup.sh made from
+/// the vanilla jar, where it would fetch it from Mojang in each new folder.
+fn prepareSoulshale(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
+    const cache = try std.fs.path.join(allocator, &.{ options.directory, "cache" });
+    try std.Io.Dir.cwd().createDirPath(io, cache);
+    try std.Io.Dir.cwd().symLink(io, try std.fs.path.join(allocator, &.{ options.root, "servers/soulshale/vanilla" }), try std.fs.path.join(allocator, &.{ cache, "vanilla" }), .{ .is_directory = true });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "soulshale.toml" }), .data = try std.fmt.allocPrint(allocator,
+        \\profile = "paper"
+        \\
+        \\[performance.activation-range]
+        \\animals = 0
+        \\monsters = 0
+        \\raiders = 0
+        \\misc = 0
+        \\water = 0
+        \\villagers = 0
+        \\flying = 0
+        \\
+        \\[performance.entity-tracking]
+        \\player-range = "vanilla"
+        \\animal-range = "vanilla"
+        \\monster-range = "vanilla"
+        \\misc-range = "vanilla"
+        \\overload-tick-millis = "disabled"
+        \\
+        \\[performance.collisions]
+        \\max-entity-collisions = "vanilla"
+        \\
+        \\[performance.chunks]
+        \\unload-delay = 100
+        \\
+        \\[performance.items]
+        \\idle-interval = 1
+        \\
+        \\[performance.explosions]
+        \\max-tnt-per-tick = "disabled"
+        \\
+        \\[performance.overload]
+        \\tick-millis = "disabled"
+        \\memory-percent = "disabled"
+        \\
+        \\[security]
+        \\max-joins-per-tick = 4096
+        \\max-pending-connections = {d}
+        \\
+        \\[updates]
+        \\check = false
+        \\auto-update = false
+        \\
+    , .{@max(256, config.maxPlayers(options.players))}) });
+}
+
 /// Links the mods setup.sh fetched and points the launcher at the vanilla jar the vanilla runs
 /// use.
 fn prepareFabric(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
@@ -827,6 +847,12 @@ pub fn now() u64 {
     var time: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &time);
     return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
+}
+
+test "console numbers parse with and without color codes" {
+    try std.testing.expectEqual(@as(?f64, 1185), number("The game time is 1185 tick(s)", "The game time is "));
+    try std.testing.expectEqual(@as(?f64, 1185), number("[INFO]: The game time is \x1b[32m1185 tick(s)", "The game time is "));
+    try std.testing.expectEqual(@as(?f64, null), number("Done (0.497s)!", "The game time is "));
 }
 
 test "tick report lines parse with and without color codes" {
@@ -855,4 +881,13 @@ test "settings replace their own line only" {
     const changed = try setting(std.testing.allocator, text, "max_players", "64");
     defer std.testing.allocator.free(changed);
     try std.testing.expectEqualStrings("[server]\nserver_port = 25565\nmax_players = 64\n", changed);
+}
+
+/// The command for a fill: a single block is set, as Pumpkin's fill writes blocks without placing
+/// them, which leaves its water still.
+fn fillCommand(buffer: []u8, from: [3]i32, to: [3]i32, block: []const u8) ![]const u8 {
+    return if (std.meta.eql(from, to))
+        std.fmt.bufPrint(buffer, "setblock {d} {d} {d} {s}", .{ from[0], from[1], from[2], block })
+    else
+        std.fmt.bufPrint(buffer, "fill {d} {d} {d} {d} {d} {d} {s}", .{ from[0], from[1], from[2], to[0], to[1], to[2], block });
 }

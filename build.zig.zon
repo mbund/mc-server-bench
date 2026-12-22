@@ -2,7 +2,7 @@
     .name = .mc_server_bench,
     .version = "0.1.0",
     .fingerprint = 0x0a293bfdb1dd2b19,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     // The bots speak the protocol through Lightning Rod's packet definitions, and the Lightning
     // Rod server the bench runs is built from its packages, all pinned with its submodule.
     .dependencies = .{

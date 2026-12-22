@@ -7,6 +7,8 @@ const linux = std.os.linux;
 const bot = @import("bot.zig");
 const scenario = @import("scenario.zig");
 const farm = @import("farm.zig");
+const tnt = @import("tnt.zig");
+const items_module = @import("items.zig");
 const server_module = @import("server.zig");
 const process = @import("process.zig");
 const report = @import("report.zig");
@@ -30,6 +32,8 @@ pub const Settings = struct {
     cows: []const usize = &.{},
     /// The items of each step of an item run, around or beside its one player.
     items: []const usize = &.{},
+    /// The TNT of each step of a TNT run: summoned each second, or in each cube.
+    tnt: []const usize = &.{},
     warmup_s: u64 = 20,
     measure_s: u64 = 60,
     /// Half the machine's CPUs each when not given.
@@ -49,9 +53,8 @@ pub const Settings = struct {
     /// Which repetition of its scenario on this machine the run is, which its results carry, as
     /// running it again on the same machine shows how far one run can be trusted.
     repeat: u32 = 1,
-    /// Whether sessions are encrypted, as on a server open to the internet. Off measures the rest
-    /// of a server without the cost of its cipher.
-    encryption: bool = true,
+    /// The heap a Java server may grow to, in MB, in place of its share of the machine.
+    java_heap_mb: ?u64 = null,
     dump_frames: ?[]const u8 = null,
     /// The port of a server `bots` joins, already running on this machine.
     port: u16 = config.port,
@@ -103,7 +106,8 @@ pub fn main(init: std.process.Init) !void {
     const counts_items = kind == .items or kind == .@"item-loop";
     if ((kind == .cows) != (settings.cows.len != 0)) return usage();
     if (counts_items != (settings.items.len != 0)) return usage();
-    const steps = if (kind == .cows) settings.cows else if (counts_items) settings.items else settings.players;
+    if ((kind.tntLoad() != null) != (settings.tnt.len != 0)) return usage();
+    const steps = if (kind == .cows) settings.cows else if (counts_items) settings.items else if (kind.tntLoad() != null) settings.tnt else settings.players;
     if (kind != .warp) {
         if (steps.len == 0 or steps[0] == 0) return usage();
         for (steps[1..], steps[0 .. steps.len - 1]) |after, before| if (after <= before) return usage();
@@ -119,8 +123,6 @@ pub fn main(init: std.process.Init) !void {
     try process.pin(settings.bot_cpus.?);
     const root = try std.process.currentPathAlloc(init.io, allocator);
     try std.Io.Dir.cwd().createDirPath(init.io, settings.out);
-    // The servers built on vanilla ask it who joining bots are, as they encrypt only in online mode.
-    if (settings.encryption) try @import("session_server.zig").start();
     const results_path = try std.fs.path.join(allocator, &.{ settings.out, "results.jsonl" });
 
     if (kind == .warp) return measureWarp(allocator, init.io, root, settings, server, results_path, host);
@@ -138,7 +140,7 @@ fn raiseFiles() void {
 fn usage() error{InvalidArguments} {
     std.log.err(
         \\usage:
-        \\  bench run --server=<name> --scenario=<name> [--terrain=flat|real|wide] [--players=<count>,...] [--cows=<count>,...] [--items=<count>,...] [options]
+        \\  bench run --server=<name> --scenario=<name> [--terrain=flat|real|wide] [--players=<count>,...] [--cows=<count>,...] [--items=<count>,...] [--tnt=<count>,...] [options]
         \\                                    measure one server in one scenario, a step for each count of players, or of cows or items
         \\                                    around one player, while it keeps up, adding a result for each to <out>/results.jsonl.
         \\                                    Counts ending in + go on past the last until the server breaks a limit
@@ -152,11 +154,12 @@ fn usage() error{InvalidArguments} {
         \\                                    generate a world runs start from, or add a dimension to it
         \\  bench tile [--server=vanilla|steel]
         \\                                    copy the tile of a pregenerated tiled world out into its grid, unless it is already
-        \\servers: vanilla lightning-rod pumpkin steel paper folia fabric-optimized
-        \\scenarios: idle wander spread explore build cows warp items item-loop join-burst
+        \\servers: vanilla lightning-rod pumpkin steel soulshale paper folia fabric-optimized
+        \\scenarios: idle wander spread explore build cows warp items item-loop join-burst tnt-water tnt-chain
         \\options: --warmup=<s> --seconds=<s> --server-cpus=<list> --bot-cpus=<list>
         \\         --bot-threads=<n> --join-interval=<ms> --read-interval=<us> --out=<directory> --keep-worlds
-        \\         --dump-frames=<path prefix> --encryption=on|off --warp-limit=<s> --repeat=<n>
+        \\         --dump-frames=<path prefix> --warp-limit=<s> --repeat=<n>
+        \\         --java-heap-mb=<n>, a Java server's heap in place of its share of the machine
     , .{});
     return error.InvalidArguments;
 }
@@ -175,6 +178,8 @@ fn parseOption(settings: *Settings, argument: []const u8) !void {
         settings.cows = try parseCounts(settings, value);
     } else if (std.mem.eql(u8, name, "--items")) {
         settings.items = try parseCounts(settings, value);
+    } else if (std.mem.eql(u8, name, "--tnt")) {
+        settings.tnt = try parseCounts(settings, value);
     } else if (std.mem.eql(u8, name, "--warmup")) {
         settings.warmup_s = try std.fmt.parseInt(u64, value, 10);
     } else if (std.mem.eql(u8, name, "--seconds")) {
@@ -190,6 +195,8 @@ fn parseOption(settings: *Settings, argument: []const u8) !void {
         if (settings.read_interval_us == 0) return error.InvalidArguments;
     } else if (std.mem.eql(u8, name, "--join-interval")) {
         settings.join_interval_ms = try std.fmt.parseInt(u64, value, 10);
+    } else if (std.mem.eql(u8, name, "--java-heap-mb")) {
+        settings.java_heap_mb = try std.fmt.parseInt(u64, value, 10);
     } else if (std.mem.eql(u8, name, "--warp-limit")) {
         settings.warp_limit_s = try std.fmt.parseInt(u64, value, 10);
     } else if (std.mem.eql(u8, name, "--out")) {
@@ -209,8 +216,6 @@ fn parseOption(settings: *Settings, argument: []const u8) !void {
         if (settings.repeat == 0) return error.InvalidArguments;
     } else if (std.mem.eql(u8, name, "--keep-worlds")) {
         settings.keep_worlds = true;
-    } else if (std.mem.eql(u8, name, "--encryption")) {
-        settings.encryption = (try parseName(enum { on, off }, value)) == .on;
     } else {
         std.log.err("unknown option {s}", .{argument});
         return error.InvalidArguments;
@@ -287,16 +292,17 @@ pub const Sample = struct {
     chunks: u64,
 };
 
+/// The server's own tick times over the window, from the tick reports its console answered:
+/// wall time from a tick's start to its end. The mean is the reports' mean, as each covers the
+/// last 100 ticks and one comes every five seconds, and the p99 the highest report's, the worst
+/// stretch of the window. Folia reports its busiest region's mean alone, with no p99.
 pub const Mspt = struct {
-    /// Where the numbers come from: the server's own tick query, its exported tick samples, Folia's
-    /// report of its busiest region, which has no percentiles, or nothing when the server reports
-    /// none.
+    /// Where the numbers come from: `tick query`, Folia's region report, or nothing when the
+    /// server answered no report.
     source: []const u8 = "none",
+    reports: usize = 0,
     mean_ms: f64 = 0,
-    p50_ms: f64 = 0,
-    p95_ms: f64 = 0,
     p99_ms: f64 = 0,
-    max_ms: f64 = 0,
 };
 
 pub const ThreadCpu = struct { name: []const u8, ms_per_tick: f64 };
@@ -309,6 +315,9 @@ pub const Window = struct {
     cpu_ms_per_tick: f64 = 0,
     cpu_cores: f64 = 0,
     mspt: Mspt = .{},
+    /// CPU time per tick of the one thread the server ticks on, as /proc counts it, where it has
+    /// one: a crosscheck of its tick times measured the same way on every server.
+    tick_thread_cpu_ms_per_tick: ?f64 = null,
     threads: []const ThreadCpu = &.{},
     rss_mb_mean: f64 = 0,
     rss_mb_max: f64 = 0,
@@ -321,6 +330,8 @@ pub const Window = struct {
     /// How far the items of the loop moved, in blocks a second each, from the positions the
     /// server sent of them.
     item_blocks_per_s: f64 = 0,
+    /// Explosions the player was told of a second, in the TNT scenarios.
+    explosions_per_s: f64 = 0,
     disk_read_mb: f64 = 0,
     disk_write_mb: f64 = 0,
     /// Round trips of the pings players sent in the window, and how many came back. Each server
@@ -330,8 +341,8 @@ pub const Window = struct {
     ping_p50_ms: f64 = 0,
     ping_p99_ms: f64 = 0,
     pings: u64 = 0,
-    /// Round trips of the actions players took in the window, until the server acknowledged them in
-    /// a tick, and how many it did: the delay players feel, the same on every server.
+    /// How long the blocks players placed in the window took to be shown to them, and how many
+    /// were: the delay players feel, the same on every server.
     action_p50_ms: f64 = 0,
     action_p99_ms: f64 = 0,
     actions: u64 = 0,
@@ -382,13 +393,13 @@ pub const Result = struct {
     host: Host = .{},
     terrain: []const u8,
     scenario: []const u8,
-    /// Whether the sessions were encrypted.
-    encrypted: bool = true,
     players: usize,
     /// Cows summoned around the players, in the cows scenario.
     cows: usize = 0,
     /// Items summoned around or beside the player, in the item scenarios.
     items: usize = 0,
+    /// TNT summoned each second, or in each cube, in the TNT scenarios.
+    tnt: usize = 0,
     started_unix_s: i64,
     /// Which repetition of its scenario the run was.
     repeat: u32 = 1,
@@ -555,9 +566,16 @@ const Run = struct {
     samples: std.ArrayList(Sample) = .empty,
     phase: []const u8 = "start",
     last_sample_ns: u64 = 0,
+    /// When the bench last asked the server for a tick report.
     last_query_ns: u64 = 0,
     cows: usize = 0,
     items: usize = 0,
+    /// A TNT scenario's load, its count and where its player stood, and when its TNT next comes,
+    /// which the bench brings through the console of every server but Lightning Rod.
+    tnt_load: ?tnt.Load = null,
+    tnt: usize = 0,
+    tnt_centre: [3]f64 = .{ 0, 0, 0 },
+    tnt_next_ns: u64 = 0,
     /// The step's new players, from `move_from`, and which the server was asked to move.
     moved: []bool = &.{},
     move_from: usize = 0,
@@ -589,7 +607,7 @@ const Run = struct {
                 done = false;
                 continue;
             }
-            self.server.teleport(self.allocator, each.label(), spot) catch |err| {
+            self.server.teleport(each.label(), spot) catch |err| {
                 self.move_error = err;
                 return true;
             };
@@ -607,25 +625,41 @@ const Run = struct {
         return true;
     }
 
-    /// Samples once a second until a condition holds or a limit passes.
+    /// Samples once a second until a condition holds or a limit passes, bringing a TNT scenario's
+    /// TNT as its periods come.
     fn wait(self: *Run, limit_s: u64, comptime done: ?fn (*Run) bool) !bool {
         const until = now() + limit_s * std.time.ns_per_s;
         while (now() < until) {
             if (self.server.exited.load(.acquire)) return error.ServerExited;
+            try self.feedTnt();
             if (done) |condition| if (condition(self)) return true;
             if (now() - self.last_sample_ns >= std.time.ns_per_s) {
                 try self.sample();
                 // Ends the step before the machine runs out, which would stop the bench with it.
                 if (self.memory_over_mb > 0) return error.MemoryLimit;
             }
-            if (std.mem.eql(u8, self.phase, "measure") and now() - self.last_query_ns >= 5 * std.time.ns_per_s) {
-                // Vanilla's report covers the last 100 ticks, so one every five seconds covers all.
+            if (std.mem.eql(u8, self.phase, "measure") and now() - self.last_query_ns >= tick_query_interval_ns) {
                 self.last_query_ns = now();
                 self.server.queryTicks() catch {};
             }
             try self.io.sleep(.fromMilliseconds(50), .awake);
         }
         return done == null;
+    }
+
+    /// Brings the TNT of every period that came, as long as a TNT scenario runs. A bench a period
+    /// behind carries on from now rather than sending what it missed at once.
+    fn feedTnt(self: *Run) !void {
+        const load = self.tnt_load orelse return;
+        if (now() < self.tnt_next_ns) return;
+        const period = tnt.periodNs(load);
+        self.tnt_next_ns = if (now() - self.tnt_next_ns > period) now() + period else self.tnt_next_ns + period;
+        try self.server.feedTnt(load, self.tnt, self.tnt_centre);
+    }
+
+    /// Whether a TNT period is about to start, the cube about to be lit.
+    fn periodStarting(self: *Run) bool {
+        return now() + 100 * std.time.ns_per_ms >= self.tnt_next_ns;
     }
 
     fn sample(self: *Run) !void {
@@ -682,7 +716,7 @@ const Run = struct {
     }
 
     fn sawItems(self: *Run) bool {
-        return self.swarm.total(.items_seen) >= self.items;
+        return loopItems(self.swarm) >= self.items;
     }
 
     fn arrived(self: *Run) bool {
@@ -739,7 +773,6 @@ fn blank(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: S
         .host = host,
         .terrain = @tagName(settings.terrain),
         .scenario = @tagName(scenario_kind),
-        .encrypted = settings.encryption,
         .players = 0,
         .started_unix_s = std.Io.Clock.now(.real, io).toSeconds(),
         .repeat = settings.repeat,
@@ -751,7 +784,8 @@ fn blank(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: S
 fn place(result: *Result, scenario_kind: scenario.Kind, count: usize) void {
     result.players = if (scenario_kind.summons()) 1 else count;
     result.cows = if (scenario_kind == .cows) count else 0;
-    result.items = if (scenario_kind.summons() and scenario_kind != .cows) count else 0;
+    result.items = if (scenario_kind.summons() and scenario_kind != .cows and scenario_kind.tntLoad() == null) count else 0;
+    result.tnt = if (scenario_kind.tntLoad() != null) count else 0;
 }
 
 /// One server's steps. The server starts once, then each count in `steps` comes in turn, players
@@ -764,9 +798,6 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
     const label = if (startup != null) try std.fmt.allocPrint(allocator, "ramp-{d}", .{steps[0]}) else if (steps.len == 1 and !settings.open) try std.fmt.allocPrint(allocator, "{d}", .{steps[0]}) else "ramp";
     const directory = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}", .{ settings.out, @tagName(settings.terrain), @tagName(scenario_kind), @tagName(kind), label });
     std.Io.Dir.cwd().deleteTree(io, directory) catch {};
-    const metrics = try std.fmt.allocPrint(allocator, "/dev/shm/mc-server-bench-{d}", .{linux.getpid()});
-    std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
     var base = try blank(allocator, io, root, settings, kind, scenario_kind, host);
 
     if (bot.probe(config.port)) return error.PortInUse;
@@ -776,12 +807,11 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
         .root = root,
         .directory = directory,
         .players = if (summoning) 1 else if (scenario_kind == .@"join-burst") most + 1 else most,
-        // Room for the most cows or items, which Lightning Rod sizes its entities for.
-        .cows = if (summoning) most else 0,
+        // Room for the most cows, items or primed TNT, which Lightning Rod sizes its entities for.
+        .cows = if (scenario_kind.tntLoad()) |load| tnt.mostPrimed(load, most) else if (summoning) most else 0,
         .cpus = settings.server_cpus.?,
-        .metrics = metrics,
+        .java_heap_mb = settings.java_heap_mb,
         .terrain = settings.terrain,
-        .encryption = settings.encryption,
     });
     var stopped = false;
     defer if (!stopped) {
@@ -829,13 +859,15 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
     for (steps, 0..) |count, index| {
         const players = if (summoning) 1 else count;
         const cows = if (scenario_kind == .cows) count else 0;
-        const item_count = if (summoning and scenario_kind != .cows) count else 0;
-        std.log.info("{s} {s} on {s} terrain with {d} players{s}", .{ @tagName(kind), @tagName(scenario_kind), @tagName(settings.terrain), players, if (cows > 0) try std.fmt.allocPrint(allocator, " among {d} cows", .{cows}) else if (item_count > 0) try std.fmt.allocPrint(allocator, " and {d} items", .{item_count}) else "" });
-        var result = step(allocator, io, settings, &run, kind, scenario_kind, players, cows, item_count, launched, metrics, base) catch |err| failed: {
+        const item_count = if (summoning and scenario_kind != .cows and scenario_kind.tntLoad() == null) count else 0;
+        const tnt_count = if (scenario_kind.tntLoad() != null) count else 0;
+        std.log.info("{s} {s} on {s} terrain with {d} players{s}", .{ @tagName(kind), @tagName(scenario_kind), @tagName(settings.terrain), players, if (cows > 0) try std.fmt.allocPrint(allocator, " among {d} cows", .{cows}) else if (item_count > 0) try std.fmt.allocPrint(allocator, " and {d} items", .{item_count}) else if (tnt_count > 0) try std.fmt.allocPrint(allocator, " and {d} TNT", .{tnt_count}) else "" });
+        var result = step(allocator, io, settings, &run, scenario_kind, players, cows, item_count, tnt_count, launched, base) catch |err| failed: {
             var broken = base;
             broken.players = players;
             broken.cows = cows;
             broken.items = item_count;
+            broken.tnt = tnt_count;
             broken.limit = switch (err) {
                 // A server gone between samples is as gone as one whose exit was seen.
                 error.ServerExited, error.ProcessGone => "the server exited",
@@ -855,9 +887,9 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
             base.full_view_s = result.full_view_s;
         }
         result.filled = settings.open and count >= room;
-        std.log.info("  {d:.2} cpu ms/tick, {d:.1} tps, {d:.2} mspt, action p99 {d:.1} ms, {d:.0} MB, {d:.1} KB/s per player, {d} problems{s}{s}", .{
-            result.window.cpu_ms_per_tick, result.window.tps,                          result.window.mspt.mean_ms, result.window.action_p99_ms,
-            result.window.rss_mb_max,      result.window.received_kb_per_s_per_player, result.problems.len,        if (result.limit.len != 0) ", stopping: " else "",
+        std.log.info("  {d:.2} cpu ms/tick, {d:.1} tps, {s} mspt, action p99 {d:.1} ms, {d:.0} MB, {d:.1} KB/s per player, {d} problems{s}{s}", .{
+            result.window.cpu_ms_per_tick, result.window.tps,                          try msptText(allocator, result.window.mspt), result.window.action_p99_ms,
+            result.window.rss_mb_max,      result.window.received_kb_per_s_per_player, result.problems.len,                         if (result.limit.len != 0) ", stopping: " else "",
             result.limit,
         });
         if (result.limit.len != 0 or index == steps.len - 1) {
@@ -875,7 +907,8 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
     var problems: std.ArrayList([]const u8) = .fromOwnedSlice(@constCast(last.problems));
     if (!server.exited.load(.acquire)) {
         const before_stop = try process.sample(server.pid);
-        last.peak_rss_mb = megabytes(before_stop.peak_rss_bytes);
+        // The most any sample of the run found.
+        for (run.samples.items) |entry| last.peak_rss_mb = @max(last.peak_rss_mb, entry.rss_mb);
         last.total_disk_write_mb = megabytes(before_stop.disk_write_bytes);
     }
     const ending = try server.stop(180);
@@ -899,19 +932,23 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
 /// Measures how fast a server runs ticks with no one online: it builds the farm, runs the warp's
 /// ticks back to back as /tick sprint does, then a player joins to check every cane grew three
 /// tall and every cow is there. Nothing goes over the network while the ticks run.
+/// How often the bench asks every server for a tick report while it measures: vanilla's report
+/// covers the last 100 ticks, five seconds, so one every five seconds covers the window.
+const tick_query_interval_ns = 5 * std.time.ns_per_s;
+
+/// How long the bench waits after each answer of the game time before asking again, while a warp
+/// runs: short, so little of the time after it ends is timed.
+const warp_poll_ms = 20;
+
 fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: Settings, kind: server_module.Kind, results_path: []const u8, host: Host) !void {
     const directory = try std.fmt.allocPrint(allocator, "{s}/{s}/warp/{s}", .{ settings.out, @tagName(settings.terrain), @tagName(kind) });
     std.Io.Dir.cwd().deleteTree(io, directory) catch {};
-    const metrics = try std.fmt.allocPrint(allocator, "/dev/shm/mc-server-bench-{d}", .{linux.getpid()});
-    std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, metrics) catch {};
     var result: Result = .{
         .server = @tagName(kind),
         .version = try server_module.version(kind, allocator, io, root),
         .host = host,
         .terrain = @tagName(settings.terrain),
         .scenario = "warp",
-        .encrypted = settings.encryption,
         .players = 0,
         .cows = farm.cows,
         .started_unix_s = std.Io.Clock.now(.real, io).toSeconds(),
@@ -937,9 +974,8 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         .players = 1,
         .cows = 0,
         .cpus = settings.server_cpus.?,
-        .metrics = metrics,
+        .java_heap_mb = settings.java_heap_mb,
         .terrain = settings.terrain,
-        .encryption = settings.encryption,
     });
     var stopped = false;
     defer if (!stopped) {
@@ -953,15 +989,35 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
     result.startup_s = seconds(now() - launched);
     try server.configure();
 
+    // A player stands in the farm while it is built, to see every block and cow come, then
+    // leaves before the warp, which runs with no one online.
     std.log.info("{s} warp: building the farm", .{@tagName(kind)});
     const build_start = now();
-    server.buildFarm(allocator) catch |err| {
-        // A server that never loads the chunks it forced, or never confirms the farm, cannot warp
-        // it, which the results say rather than leaving the server out.
+    const failed_frames = openDirectory(allocator, directory);
+    defer if (failed_frames) |fd| {
+        _ = linux.close(fd);
+    };
+    const swarm_configuration: bot.Configuration = .{ .port = config.port, .kind = .warp, .terrain = settings.terrain, .join_interval_ns = settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .failed_frames = failed_frames };
+    const builder = try bot.Swarm.init(allocator, swarm_configuration, 1, 1);
+    var building: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = builder, .started_ns = launched, .memory_limit_mb = host.memory_mb * limits.memory_share };
+    try builder.start();
+    builder.admit(1);
+    building.phase = "build";
+    const built: anyerror!void = if (!try building.wait(120, Run.joined))
+        error.BuilderNeverJoined
+    else if (!try building.wait(120, Run.viewed))
+        error.BuilderNeverViewed
+    else
+        server.buildFarm(allocator, builder);
+    builder.stop();
+    built catch |err| {
+        // A server that never confirms the farm cannot warp it, which the results say rather
+        // than leaving the server out.
         result.limit = switch (err) {
-            error.FarmNeverLoaded => "the force loaded chunks never loaded",
-            error.FarmNotBuilt => "the server never confirmed the farm's blocks",
-            error.CowsNotSummoned => "the server never confirmed the farm's cows",
+            error.BuilderNeverJoined => "the player that watches the farm built never joined",
+            error.BuilderNeverViewed => "the player that watches the farm built had no full view",
+            error.FarmNotBuilt => "the player never saw the farm's blocks",
+            error.CowsNotSummoned => "the player never saw the farm's cows",
             else => @errorName(err),
         };
         try problems.append(allocator, result.limit);
@@ -975,20 +1031,23 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         return;
     };
     result.warp.build_s = seconds(now() - build_start);
-    // Lighting and the fills' block updates finish before the warp.
+    // Lighting and the fills' block updates finish, and the player is gone, before the warp.
     try io.sleep(.fromSeconds(5), .awake);
 
+    // The clock starts once the server answered the game time asked right after the sprint, so
+    // it took the sprint, and stops at the first answer the sprint's last tick passed. Asked again
+    // a moment after each answer, every server alike, so at most a tick at normal speed after
+    // the sprint ends is timed.
     std.log.info("{s} warp: running {d} ticks", .{ @tagName(kind), farm.warp_ticks });
     const first = try process.sample(server.pid);
     var rss_max = first.rss_bytes;
+    const from = try server.startWarp(farm.warp_ticks);
     const warp_start = now();
-    const from = try server.startWarp(allocator, farm.warp_ticks);
     var finished = false;
     while (!finished) {
-        if (server.exited.load(.acquire)) return error.ServerExited;
         if (now() - warp_start > settings.warp_limit_s * std.time.ns_per_s) break;
-        try io.sleep(.fromMilliseconds(100), .awake);
-        finished = try server.warped(allocator, from, farm.warp_ticks);
+        try io.sleep(.fromMilliseconds(warp_poll_ms), .awake);
+        finished = try server.gameTime(30) >= from + farm.warp_ticks;
         rss_max = @max(rss_max, (try process.sample(server.pid)).rss_bytes);
     }
     const warp_end = now();
@@ -996,7 +1055,7 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
     result.warp.seconds = seconds(warp_end - warp_start);
     result.warp.rss_mb_max = megabytes(rss_max);
     if (finished) {
-        result.warp.ran = try server.warpTime(allocator, from);
+        result.warp.ran = farm.warp_ticks;
         result.warp.ms_per_tick = result.warp.seconds * 1000 / @as(f64, @floatFromInt(result.warp.ran));
         result.warp.cpu_ms_per_tick = @as(f64, @floatFromInt(last.cpu_ns - first.cpu_ns)) / std.time.ns_per_ms / @as(f64, @floatFromInt(result.warp.ran));
         std.log.info("  {d} ticks in {d:.1} s, {d:.3} ms/tick, {d:.3} cpu ms/tick", .{ result.warp.ran, result.warp.seconds, result.warp.ms_per_tick, result.warp.cpu_ms_per_tick });
@@ -1006,11 +1065,7 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
     }
 
     // One player joins to check the farm.
-    const failed_frames = openDirectory(allocator, directory);
-    defer if (failed_frames) |fd| {
-        _ = linux.close(fd);
-    };
-    const swarm = try bot.Swarm.init(allocator, .{ .port = config.port, .kind = .warp, .terrain = settings.terrain, .join_interval_ns = settings.join_interval_ms * std.time.ns_per_ms, .read_interval_ns = settings.read_interval_us * std.time.ns_per_us, .failed_frames = failed_frames }, 1, 1);
+    const swarm = try bot.Swarm.init(allocator, swarm_configuration, 1, 1);
     var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched, .memory_limit_mb = host.memory_mb * limits.memory_share };
     try swarm.start();
     swarm.admit(1);
@@ -1030,7 +1085,7 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} failed: {s} {s} ({s})", .{ each.label(), @errorName(each.failure.?), each.reasonText(), each.stateText() }));
     if (result.limit.len == 0 and problems.items.len != 0) result.limit = "the farm did not grow as vanilla's does";
 
-    if (!server.exited.load(.acquire)) result.peak_rss_mb = megabytes((try process.sample(server.pid)).peak_rss_bytes);
+    result.peak_rss_mb = result.warp.rss_mb_max;
     const ending = try server.stop(180);
     stopped = true;
     result.stop_s = ending.seconds;
@@ -1048,13 +1103,14 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
 
 /// One step of a run: the players up to `players` join, settle and are measured, and the step
 /// is checked against the limits.
-fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run, kind: server_module.Kind, scenario_kind: scenario.Kind, players: usize, cows: usize, item_count: usize, launched: u64, metrics: []const u8, base: Result) !Result {
+fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run, scenario_kind: scenario.Kind, players: usize, cows: usize, item_count: usize, tnt_count: usize, launched: u64, base: Result) !Result {
     const swarm = run.swarm;
     const server = run.server;
     var result = base;
     result.players = players;
     result.cows = cows;
     result.items = item_count;
+    result.tnt = tnt_count;
     var problems: std.ArrayList([]const u8) = .empty;
     // A join burst's players join in its measured window, the bursts themselves what it measures.
     const bursting = scenario_kind == .@"join-burst";
@@ -1080,13 +1136,24 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         // Servers load the field around the player while it joins, and refuse a cow in a chunk
         // not yet loaded, so the first cows come once the player holds a full view.
         if (run.cows == 0 and !try run.wait(120, Run.viewed)) try problems.append(allocator, "the player had no full view to summon cows in");
-        try server.summonCows(allocator, run.cows, cows, swarm.bots[0].origin);
+        try server.summonCows(run.cows, cows, swarm.bots[0].origin);
         run.cows = cows;
         if (!try run.wait(120, Run.sawCows)) {
             cows_missing = cows -| swarm.total(.cows_seen);
             try problems.append(allocator, try std.fmt.allocPrint(allocator, "the player saw {d} of {d} cows", .{ swarm.total(.cows_seen), cows }));
         }
     }
+    if (scenario_kind.tntLoad()) |load| if (tnt_count > run.tnt) {
+        // The step's box, built again for its count, once the player holds a full view, then its
+        // TNT, from now on through warming up and measuring.
+        run.phase = "tnt";
+        if (run.tnt == 0 and !try run.wait(120, Run.viewed)) try problems.append(allocator, "the player had no full view to build the TNT's box in");
+        run.tnt_centre = swarm.bots[0].origin;
+        try server.buildTnt(swarm, load, tnt_count, run.tnt_centre);
+        run.tnt_load = load;
+        run.tnt = tnt_count;
+        run.tnt_next_ns = 0;
+    };
     var items_missing: u64 = 0;
     if (item_count > run.items) {
         // The step's new items, before warming up, and every item sent to the player: the loop's
@@ -1094,13 +1161,13 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         run.phase = "items";
         if (run.items == 0) {
             if (!try run.wait(120, Run.viewed)) try problems.append(allocator, "the player had no full view to summon items in");
-            if (scenario_kind == .@"item-loop") try server.buildLoop(swarm.bots[0].origin);
+            if (scenario_kind == .@"item-loop") try server.buildLoop(swarm, swarm.bots[0].origin);
         }
-        try server.summonItems(allocator, scenario_kind == .@"item-loop", run.items, item_count, swarm.bots[0].origin);
+        try server.summonItems(scenario_kind == .@"item-loop", run.items, item_count, swarm.bots[0].origin);
         run.items = item_count;
         if (!try run.wait(120, Run.sawItems)) {
-            items_missing = item_count -| swarm.total(.items_seen);
-            try problems.append(allocator, try std.fmt.allocPrint(allocator, "the player saw {d} of {d} items", .{ swarm.total(.items_seen), item_count }));
+            items_missing = item_count -| loopItems(swarm);
+            try problems.append(allocator, try std.fmt.allocPrint(allocator, "the player saw {d} of {d} items", .{ loopItems(swarm), item_count }));
         }
     }
     if (scenario_kind.travels()) {
@@ -1126,6 +1193,9 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     // hot code, so its first count costs what that count does rather than the start.
     // A join burst has nothing to warm up: its first step, of one player, takes the server's own.
     _ = try run.wait(if (bursting) 0 else settings.warmup_s + if (opening) first_warmup_s else 0, null);
+    // A chain's window starts as a cube is lit, so a window of whole periods holds whole chains,
+    // the same number on every server, rather than whatever parts of them its start cut.
+    if (run.tnt_load == .chain) _ = try run.wait(tnt.periodNs(.chain) / std.time.ns_per_s + 1, Run.periodStarting);
 
     run.phase = "measure";
     try run.sample();
@@ -1138,13 +1208,14 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     const first_received = swarm.total(.bytes_in);
     const first_sent = swarm.total(.bytes_out);
     const first_chunks = swarm.total(.chunks);
-    const first_travel = swarm.total(.item_travel_mm);
+    const first_laps = swarm.total(.laps);
+    const first_lap_ns = swarm.total(.lap_ns);
+    const first_explosions = swarm.total(.explosions);
     const first_corrections = swarm.total(.corrections);
     const first_latency = swarm.latency(.ping);
     const first_actions = swarm.latency(.action);
     run.last_query_ns = now();
     if (bursting) chunkless = try joinBursts(allocator, run, settings, players, &problems, &result) else _ = try run.wait(settings.measure_s, null);
-    try server.queryTicks();
     try run.sample();
     const window_end = now();
     const last_usage = try process.sample(server.pid);
@@ -1153,7 +1224,8 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     const last_time, const last_time_ns = swarm.gameTime();
     const last_latency = swarm.latency(.ping);
     const last_actions = swarm.latency(.action);
-    // Give the last tick report a moment to arrive.
+    // The last report, which covers the window's last ticks, a moment after its end.
+    try server.queryTicks();
     try io.sleep(.fromMilliseconds(500), .awake);
 
     const window = &result.window;
@@ -1164,6 +1236,8 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     window.cpu_cores = seconds(last_usage.cpu_ns - first_usage.cpu_ns) / window.seconds;
     window.bot_cpu = seconds(last_bots.cpu_ns - first_bots.cpu_ns) / window.seconds / @as(f64, @floatFromInt(cpuCount(settings.bot_cpus.?)));
     window.threads = try threadBreakdown(allocator, first_threads, last_threads, ticks);
+    if (server.options.kind.tickThread()) |name| window.tick_thread_cpu_ms_per_tick = threadMs(first_threads, last_threads, name, ticks);
+    window.mspt = reportedTicks(server, window_start, window_end + std.time.ns_per_s);
     for (run.samples.items[first..]) |entry| {
         window.rss_mb_mean += entry.rss_mb;
         window.rss_mb_max = @max(window.rss_mb_max, entry.rss_mb);
@@ -1173,13 +1247,12 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     window.received_kb_per_s_per_player = window.received_kb_per_s / @as(f64, @floatFromInt(players));
     window.sent_kb_per_s = kilobytes(swarm.total(.bytes_out) - first_sent) / window.seconds;
     window.chunks_per_s = @as(f64, @floatFromInt(swarm.total(.chunks) - first_chunks)) / window.seconds;
-    if (item_count > 0) window.item_blocks_per_s = @as(f64, @floatFromInt(swarm.total(.item_travel_mm) - first_travel)) / 1000 / window.seconds / @as(f64, @floatFromInt(item_count));
+    // How fast the tracers came round the loop, one lap of its length each.
+    const laps = swarm.total(.laps) - first_laps;
+    if (laps > 0) window.item_blocks_per_s = @as(f64, @floatFromInt(laps * items_module.loop_length)) / seconds(swarm.total(.lap_ns) - first_lap_ns);
+    if (tnt_count > 0) window.explosions_per_s = @as(f64, @floatFromInt(swarm.total(.explosions) - first_explosions)) / window.seconds;
     window.disk_read_mb = megabytes(last_usage.disk_read_bytes - first_usage.disk_read_bytes);
     window.disk_write_mb = megabytes(last_usage.disk_write_bytes - first_usage.disk_write_bytes);
-    window.mspt = if (kind == .@"lightning-rod")
-        try exportedTicks(allocator, io, metrics, window_start, window_end)
-    else
-        reportedTicks(server, window_start, window_end + std.time.ns_per_s);
     var pings: [bot.Latency.buckets]u64 = undefined;
     for (&pings, first_latency, last_latency) |*count, before, after| count.* = after - before;
     window.pings = 0;
@@ -1193,7 +1266,7 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     window.action_p50_ms = percentile(&actions, window.actions, 0.50);
     window.action_p99_ms = percentile(&actions, window.actions, 0.99);
     if (window.tps == 0) try problems.append(allocator, "no world time reached the bots, so ticks per second is unknown");
-    if (window.actions == 0) try problems.append(allocator, "no action was acknowledged, so the delay players feel is unknown");
+    if (window.actions == 0) try problems.append(allocator, "no placed block was shown, so the delay players feel is unknown");
 
     result.view_s = try medianGap(allocator, swarm, .spawned_ns, .viewed_ns);
     result.first_chunk_s = seconds(earliest(swarm, .first_chunk_ns) -| launched);
@@ -1213,14 +1286,14 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     for (swarm.joining()) |*each| viewless += @intFromBool(each.phase.load(.acquire) != .failed and !scenario_kind.heldView(&each.counters));
     const corrections = swarm.total(.corrections) - first_corrections;
     // Items never despawn or merge in a run, and the player is the only other entity, so any
-    // entity removed is an item the server lost.
-    const items_removed = if (item_count > 0) swarm.total(.entities_removed) else 0;
+    // entity removed but the tracers it picked up is an item the server lost.
+    const items_removed = if (item_count > 0) swarm.total(.entities_removed) -| swarm.total(.tracer_pickups) else 0;
     const broken: []const u8 = if (failed != 0)
         try std.fmt.allocPrint(allocator, "{d} {s} disconnected", .{ failed, if (failed == 1) "player was" else "players were" })
     else if (!bursting and window.tps < limits.tps)
         try std.fmt.allocPrint(allocator, "{d:.1} TPS", .{window.tps})
     else if (!bursting and window.actions != 0 and window.action_p99_ms > limits.action_p99_ms)
-        try std.fmt.allocPrint(allocator, "action acknowledged p99 {d:.0} ms", .{window.action_p99_ms})
+        try std.fmt.allocPrint(allocator, "placed block shown p99 {d:.0} ms", .{window.action_p99_ms})
     else if (chunkless != 0)
         try std.fmt.allocPrint(allocator, "{d} {s} no first chunk within {d} s", .{ chunkless, if (chunkless == 1) "player got" else "players got", burst_limit_s })
     else if (cows_missing != 0)
@@ -1230,7 +1303,9 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     else if (items_removed != 0)
         try std.fmt.allocPrint(allocator, "the server removed {d} items", .{items_removed})
     else if (scenario_kind == .@"item-loop" and window.item_blocks_per_s < limits.item_blocks_per_s)
-        try std.fmt.allocPrint(allocator, "the items stopped flowing, {d:.2} blocks a second each", .{window.item_blocks_per_s})
+        try std.fmt.allocPrint(allocator, "the items stopped flowing, {d:.2} blocks a second", .{window.item_blocks_per_s})
+    else if (tnt_count > 0 and window.explosions_per_s == 0)
+        "the server set off none of its TNT"
     else if (viewless != 0)
         try std.fmt.allocPrint(allocator, "{d} {s} no full view", .{ viewless, if (viewless == 1) "player had" else "players had" })
     else if (corrections != 0)
@@ -1310,7 +1385,7 @@ fn check(allocator: std.mem.Allocator, swarm: *bot.Swarm, kind: scenario.Kind, p
                 try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} saw {d} of {d} other players", .{ each.label(), counters.get(.players_seen), players - 1 })),
             .spread, .build => if (counters.get(.arrived_ns) == 0) try problems.append(allocator, try std.fmt.allocPrint(allocator, "{s} never reached its spot", .{each.label()})),
             // Measured when the cows were summoned, before warming up.
-            .explore, .cows, .warp, .items, .@"item-loop", .@"join-burst" => {},
+            .explore, .cows, .warp, .items, .@"item-loop", .@"join-burst", .@"tnt-water", .@"tnt-chain" => {},
         }
         // Servers acknowledge every edit up to a sequence, often several at once, so the newest
         // acknowledged sequence must keep within a second of the newest edit sent.
@@ -1364,60 +1439,40 @@ fn reportedTicks(server: *Server, from_ns: u64, to_ns: u64) Mspt {
     var reports: [256]server_module.TickReport = undefined;
     const count = server.tickReports(from_ns, to_ns, &reports);
     if (count == 0) return .{};
-    // Folia's region reports have no percentiles, only the busiest region's mean.
-    var mspt: Mspt = .{ .source = if (reports[0].percentiles) "tick query" else "region report" };
+    var mspt: Mspt = .{ .source = if (reports[0].percentiles) "tick query" else "region report", .reports = count };
     for (reports[0..count]) |entry| {
         mspt.mean_ms += entry.mean_ms;
-        mspt.p50_ms += entry.p50_ms;
-        mspt.p95_ms += entry.p95_ms;
-        mspt.p99_ms += entry.p99_ms;
-        mspt.max_ms = @max(mspt.max_ms, if (entry.percentiles) entry.p99_ms else entry.mean_ms);
+        mspt.p99_ms = @max(mspt.p99_ms, entry.p99_ms);
     }
-    // Each report covers the same hundred ticks, so their mean is the mean of the window.
-    const n: f64 = @floatFromInt(count);
-    mspt.mean_ms /= n;
-    mspt.p50_ms /= n;
-    mspt.p95_ms /= n;
-    mspt.p99_ms /= n;
+    mspt.mean_ms /= @floatFromInt(count);
     return mspt;
 }
 
-/// Lightning Rod's exported duration of every tick in the window.
-fn exportedTicks(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, from_ns: u64, to_ns: u64) !Mspt {
-    var durations: std.ArrayList(u64) = .empty;
-    var dir = std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true }) catch return .{};
-    defer dir.close(io);
-    var entries = dir.iterate();
-    const Observation = struct { type: []const u8 = "", name: []const u8 = "", recorded_ns: i128 = 0, value: u64 = 0 };
-    while (try entries.next(io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".metrics.jsonl")) continue;
-        const bytes = try dir.readFileAlloc(io, entry.name, allocator, .limited(1 << 30));
-        var lines = std.mem.splitScalar(u8, bytes, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.indexOf(u8, line, "\"server.tick\"") == null) continue;
-            const parsed = std.json.parseFromSliceLeaky(Observation, allocator, line, .{ .ignore_unknown_fields = true }) catch continue;
-            if (parsed.recorded_ns < from_ns or parsed.recorded_ns > to_ns) continue;
-            try durations.append(allocator, parsed.value);
-        }
+/// The mean and p99 tick time as the log shows them, n/a where the server reported none.
+fn msptText(allocator: std.mem.Allocator, mspt: Mspt) ![]const u8 {
+    if (std.mem.eql(u8, mspt.source, "none")) return "n/a";
+    if (std.mem.eql(u8, mspt.source, "region report")) return std.fmt.allocPrint(allocator, "{d:.2} (p99 n/a)", .{mspt.mean_ms});
+    return std.fmt.allocPrint(allocator, "{d:.2} (p99 {d:.2})", .{ mspt.mean_ms, mspt.p99_ms });
+}
+
+/// CPU per tick of the one thread named `name`, null where none or more than one has it.
+fn threadMs(first: []const ThreadTime, last: []const ThreadTime, name: []const u8, ticks: f64) ?f64 {
+    var found: ?u64 = null;
+    for (last) |thread| {
+        if (!std.mem.eql(u8, thread.name, name)) continue;
+        if (found != null) return null;
+        var before: u64 = 0;
+        for (first) |earlier| if (earlier.id == thread.id) {
+            before = earlier.ticks;
+        };
+        found = thread.ticks -| before;
     }
-    if (durations.items.len == 0) return .{};
-    std.mem.sort(u64, durations.items, {}, std.sort.asc(u64));
-    var sum: u128 = 0;
-    for (durations.items) |value| sum += value;
-    const at = struct {
-        fn quantile(values: []const u64, fraction: f64) f64 {
-            const index: usize = @intFromFloat(@floor(fraction * @as(f64, @floatFromInt(values.len - 1))));
-            return @as(f64, @floatFromInt(values[index])) / std.time.ns_per_ms;
-        }
-    }.quantile;
-    return .{
-        .source = "server.tick samples",
-        .mean_ms = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(durations.items.len)) / std.time.ns_per_ms,
-        .p50_ms = at(durations.items, 0.5),
-        .p95_ms = at(durations.items, 0.95),
-        .p99_ms = at(durations.items, 0.99),
-        .max_ms = at(durations.items, 1),
-    };
+    return @as(f64, @floatFromInt((found orelse return null) * 10)) / ticks;
+}
+
+/// The loop's items the player was sent, but the tracers it dropped.
+fn loopItems(swarm: *bot.Swarm) u64 {
+    return swarm.total(.items_seen) -| swarm.total(.tracer_drops);
 }
 
 const ThreadTime = struct { id: u32, name: []const u8, ticks: u64 };
@@ -1516,8 +1571,8 @@ test {
     _ = process;
     _ = @import("cfb8.zig");
     _ = @import("tile.zig");
-    _ = @import("session_server.zig");
     _ = @import("items.zig");
+    _ = tnt;
     _ = @import("charts.zig");
     _ = @import("report.zig");
 }
@@ -1548,7 +1603,6 @@ fn medianGap(allocator: std.mem.Allocator, swarm: *bot.Swarm, from: bot.Counter,
     std.mem.sort(u64, gaps.items, {}, std.sort.asc(u64));
     return seconds(gaps.items[gaps.items.len / 2]);
 }
-
 
 /// A join burst's step, in its measured window: `burst_repeats` times, the last players leave and
 /// `players` join all at once, each burst timed from the moment they connected, and the bots' own
@@ -1626,7 +1680,6 @@ fn median(values: []f64) f64 {
     std.mem.sort(f64, values, {}, std.sort.asc(f64));
     return values[(values.len - 1) / 2];
 }
-
 
 test "percentiles of a burst are the gaps a share of its players took no longer than" {
     var input: [16]u8 = undefined;
@@ -1775,6 +1828,7 @@ fn pregen(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: 
         .radius = settings.radius,
         .dimension = settings.dimension,
         .cpus = settings.server_cpus.?,
+        .java_heap_mb = settings.java_heap_mb,
     });
     const world = try std.fs.path.join(allocator, &.{ directory, kind.worldPaths()[0] });
     std.log.info("world of {d:.0} MB in {s}", .{ megabytes(try diskUsage(allocator, io, world)), world });

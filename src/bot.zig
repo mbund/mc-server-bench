@@ -7,11 +7,11 @@ const linux = std.os.linux;
 const protocols = @import("protocols");
 const java = @import("minecraft_java");
 const scenario = @import("scenario.zig");
-const offlineUuid = @import("session_server.zig").offlineUuid;
 const farm = @import("farm.zig");
+const items = @import("items.zig");
 const cfb8 = @import("cfb8.zig");
 
-pub const Version = protocols.version("26.2");
+pub const Version = protocols.version(@import("config.zig").minecraft);
 const Protocol = Version.Protocol;
 pub const protocol_number = Version.protocol_number;
 
@@ -38,8 +38,8 @@ pub const read_interval_ns = 5 * std.time.ns_per_ms;
 /// the bots ask. Vanilla clamps the rate to 64, Pumpkin and SteelMC to 500, and Lightning Rod
 /// does not pace by it.
 pub const chunks_per_tick: f32 = 1_000_000;
-pub const entity_player = 156;
-pub const entity_cow = 30;
+pub const entity_player = Version.Registry.entityId("minecraft:player").?;
+pub const entity_cow = Version.Registry.entityId("minecraft:cow").?;
 pub const entity_item = Version.Registry.entityId("minecraft:item").?;
 
 /// The chunks a bot holds loaded, by position, in a fixed table no larger than a view and the
@@ -235,14 +235,20 @@ test "the ground reads a chunk's heightmap" {
     try std.testing.expect(ground.contains(-1, 0));
 }
 
-/// Sugar cane's block in 26.2, for the warp scenario's check, set before the bots start.
+/// Sugar cane's block in the release the bots speak, for the warp scenario's check, set before
+/// the bots start.
 var cane_block: u16 = 0;
 
 fn isCane(state: u32) bool {
     const blocks = Version.Registry.block_state_to_block;
     return state < blocks.len and blocks[state] == cane_block;
 }
-pub const item_stone = 1;
+pub const item_stone = Version.Registry.itemId("minecraft:stone").?;
+const stone_block = Version.Registry.block_state_to_block[@intCast(Version.Registry.blockStateId("minecraft:stone").?)];
+const item_tracer = Version.Registry.itemId(items.tracer_kind).?;
+
+/// When an item came to the bot, by the clock and by the game time it last heard.
+pub const Added = struct { ns: u64, game_time: u64 };
 
 pub const Counter = enum {
     bytes_in,
@@ -263,9 +269,14 @@ pub const Counter = enum {
     /// Cows of the warp scenario still where they were summoned, as one that never wandered is.
     cows_unmoved,
     items_seen,
-    /// How far the items the bot keeps track of moved, in millimetres: from one position the
-    /// server sent of each to the next, which every server sends of items flowing, however seldom.
-    item_travel_mm,
+    /// The item loop's tracers the bot dropped and picked up, and of those it picked up the ones
+    /// that came round the loop, and the time they took in all.
+    tracer_drops,
+    tracer_pickups,
+    laps,
+    lap_ns,
+    /// Explosions the server told the bot of, as it tells every player within 64 blocks.
+    explosions,
     entities_removed,
     edits,
     acks,
@@ -282,23 +293,22 @@ pub const Counter = enum {
     /// When the bench let the bot join, from which its own join is timed.
     admitted_ns,
     first_chunk_ns,
-    /// When the bot had the chunks of a full view around its spawn.
+    /// When the bot first held every chunk of the view around where it stood.
     viewed_ns,
     /// When the server moved the bot to where its scenario starts, and when every chunk of the
     /// view around it there was loaded.
     placed_ns,
     placed_view_ns,
-    /// Chunks of the view around where the bot was moved that it does not hold, as last
-    /// counted, and the offset of one of them, x in the high half and z in the low.
+    /// Chunks of the view around where the bot stands that it does not hold, as last counted,
+    /// and the offset of one of them, x in the high half and z in the low.
     view_missing,
     view_missing_at,
     /// When the bot reached the place its scenario sends it to.
     arrived_ns,
 };
 
-/// Actions a bot times at once: one a tick at most, so the server may take three seconds to
-/// acknowledge one before it goes untimed.
-const action_window = 64;
+/// How long an action waits to be seen before it counts as taking that long and the next is sent.
+const mark_patience_ns = 5 * std.time.ns_per_s;
 
 /// Round trips, of pings or of edits, in buckets a quarter of a power of two wide in microseconds,
 /// so any percentile is within about 12% at every scale. Bots record into their own and the swarm adds
@@ -344,22 +354,22 @@ pub const Counters = struct {
 
     pub fn add(self: *Counters, counter: Counter, amount: u64) void {
         // Only the bot's worker adds, so nothing is lost between the two, and neither is locked.
-        const value = &self.values[@intFromEnum(counter)];
+        const value = &self.values[@backingInt(counter)];
         value.store(value.load(.monotonic) +% amount, .monotonic);
     }
 
     pub fn set(self: *Counters, counter: Counter, value: u64) void {
-        self.values[@intFromEnum(counter)].store(value, .monotonic);
+        self.values[@backingInt(counter)].store(value, .monotonic);
     }
 
     pub fn get(self: *const Counters, counter: Counter) u64 {
-        return self.values[@intFromEnum(counter)].load(.acquire);
+        return self.values[@backingInt(counter)].load(.acquire);
     }
 
     /// Sets a moment once, so the first time something happened stays. What the bot learned
     /// before it is seen by whoever reads the moment.
     pub fn mark(self: *Counters, counter: Counter, value: u64) void {
-        _ = self.values[@intFromEnum(counter)].cmpxchgStrong(0, @max(1, value), .release, .monotonic);
+        _ = self.values[@backingInt(counter)].cmpxchgStrong(0, @max(1, value), .release, .monotonic);
     }
 };
 
@@ -425,6 +435,12 @@ pub const Bot = struct {
     recent_count: usize = 0,
     entity: i32 = 0,
     spawned: bool = false,
+    /// The teleport the bot joined with, confirmed on its second tick after rather than at once,
+    /// so a whole server tick has passed. A client confirms it once it has built its world, a
+    /// moment later, and vanilla 26.3 checks a confirmation handled in the tick the player joined
+    /// as a move from the origin. The ticks still to wait.
+    unconfirmed: ?i32 = null,
+    unconfirmed_ticks: u8 = 0,
     /// Moved by the server to where its scenario starts.
     placed: bool = false,
     /// The chunks the bot has loaded, as the server sent and unloaded them, and whether it
@@ -441,8 +457,10 @@ pub const Bot = struct {
     collided: bool = false,
     /// The ground the bot walks on, the swarm's, and how, in `wander`.
     ground: ?*Ground = null,
-    /// Where each item the bot was sent is, by entity, in `item-loop`, to tell how far they flow.
-    item_positions: ?*std.AutoHashMapUnmanaged(i32, [3]f64) = null,
+    /// When each item the bot was sent came, by entity, in `item-loop`, to time the tracers' laps.
+    item_adds: ?*std.AutoHashMapUnmanaged(i32, Added) = null,
+    /// The pickups when the bot last emptied its inventory.
+    tracer_cleared: u64 = 0,
     walk: scenario.Walk = .{},
     /// Where the server first put the bot.
     origin: [3]f64 = @splat(0),
@@ -468,14 +486,14 @@ pub const Bot = struct {
     counters: Counters = .{},
     /// Round trips of pings, which vanilla answers from its network thread.
     latency: Latency = .{},
-    /// Round trips of actions, block edits and uses of the hand, from sending one until the server
-    /// acknowledged its sequence, which vanilla does in the player's tick after handling it: the
-    /// wait for a tick, the tick and what the server is still sending, the delay players feel.
+    /// How long the bot's actions took: from placing a block until the server told it the block
+    /// is there, as it tells every player in view. The world changes only as the server ticks, so
+    /// this is the wait for a tick, the tick and what the server is still sending, the delay
+    /// players feel, the same on every server.
     action_latency: Latency = .{},
-    /// When each of the latest actions was sent, by its sequence.
-    action_sent_ns: [action_window]u64 = undefined,
-    /// The highest action sequence timed so far.
-    action_timed: i32 = 0,
+    /// The block the bot placed for the action it times, and when, zero once it was seen.
+    mark_at: [3]i32 = @splat(0),
+    mark_sent_ns: u64 = 0,
     /// When the bot next uses its hand.
     action_due_ns: u64 = 0,
     /// When the bot may start joining, once the swarm admits it.
@@ -657,7 +675,7 @@ pub const Bot = struct {
         packet.varint(2);
         try self.queue(packet.bytes());
 
-        packet = .init(&buffer, Protocol.login.toServer.packetId(.login_start));
+        packet = .init(&buffer, Protocol.login.toServer.packetId(.hello));
         packet.string(self.label());
         packet.int(u128, offlineUuid(self.label()));
         try self.queue(packet.bytes());
@@ -766,7 +784,7 @@ pub const Bot = struct {
             if (low < 0x80 or high < 0x80) {
                 const id: usize = if (low < 0x80) low else @as(usize, low & 0x7f) | @as(usize, high) << 7;
                 const want: Want = if (id < wants.len) wants[id] else .nothing;
-                if (want == .nothing or (want == .items and self.item_positions == null)) {
+                if (want == .nothing) {
                     self.account(@intCast(id), to - from, to - from - compressed);
                     return;
                 }
@@ -807,9 +825,11 @@ pub const Bot = struct {
         var reader: Reader = .{ .bytes = body };
         const id = try reader.varint();
         const want: Want = if (id >= 0 and id < wants.len) wants[@intCast(id)] else .nothing;
-        if (want == .whole or (id == Protocol.play.toClient.packetId(.map_chunk) and worker.swarm.config.kind == .warp)) return self.readWhole(worker, buffer, from, to);
+        if (want == .whole or (id == Protocol.play.toClient.packetId(.level_chunk_with_light) and worker.swarm.config.kind == .warp)) return self.readWhole(worker, buffer, from, to);
+        // Block changes are read whole while the bench waits to see blocks set.
+        if (isBlockChange(id) and self.watchesBlocks(worker)) return self.readWhole(worker, buffer, from, to);
         // A chunk near spawn in `wander` is read on through its heightmaps, which bots walk on.
-        if (id == Protocol.play.toClient.packetId(.map_chunk) and self.walksOn(reader)) {
+        if (id == Protocol.play.toClient.packetId(.level_chunk_with_light) and self.walksOn(reader)) {
             body = if (inflated) try self.peek(worker, buffer, start, to, worker.ground_start[0..@min(worker.ground_start.len, decoded)]) else plain: {
                 const end = @min(to, start + ground_peek);
                 self.decrypt(buffer, start, end, worker.plain);
@@ -889,17 +909,17 @@ pub const Bot = struct {
         const In = Protocol.login.toClient;
         const Out = Protocol.login.toServer;
         var buffer: [256]u8 = undefined;
-        if (id == In.packetId(.compress)) {
+        if (id == In.packetId(.login_compression)) {
             const threshold = try reader.varint();
             self.compressed = threshold >= 0;
             self.threshold = @intCast(@max(threshold, 0));
-        } else if (id == In.packetId(.success)) {
+        } else if (id == In.packetId(.login_finished)) {
             var packet: Packet = .init(&buffer, Out.packetId(.login_acknowledged));
             try self.queue(packet.bytes());
             self.phase.store(.configuration, .release);
             try self.introduce();
-        } else if (id == In.packetId(.login_plugin_request)) {
-            var packet: Packet = .init(&buffer, Out.packetId(.login_plugin_response));
+        } else if (id == In.packetId(.custom_query)) {
+            var packet: Packet = .init(&buffer, Out.packetId(.custom_query_answer));
             packet.varint(try reader.varint());
             packet.boolean(false);
             try self.queue(packet.bytes());
@@ -908,9 +928,9 @@ pub const Bot = struct {
             packet.string(try reader.string());
             packet.boolean(false);
             try self.queue(packet.bytes());
-        } else if (id == In.packetId(.encryption_begin)) {
+        } else if (id == In.packetId(.hello)) {
             try self.encrypt(worker, reader);
-        } else if (id == In.packetId(.disconnect)) {
+        } else if (id == In.packetId(.login_disconnect)) {
             self.fail(error.LoginRejected, reader.rest());
         }
     }
@@ -929,7 +949,7 @@ pub const Bot = struct {
         const secret_bytes = try rsaEncrypt(self.random.random(), public_key, &secret, &encrypted_secret);
         const token_bytes = try rsaEncrypt(self.random.random(), public_key, token, &encrypted_token);
         var buffer: [2 * rsa_bytes_maximum + 16]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.login.toServer.packetId(.encryption_begin));
+        var packet: Packet = .init(&buffer, Protocol.login.toServer.packetId(.key));
         packet.string(secret_bytes);
         packet.string(token_bytes);
         try self.queueCompressible(worker, packet.bytes());
@@ -947,7 +967,7 @@ pub const Bot = struct {
         packet.string("minecraft:brand");
         packet.string("vanilla");
         try self.queue(packet.bytes());
-        packet = .init(&buffer, Out.packetId(.settings));
+        packet = .init(&buffer, Out.packetId(.client_information));
         packet.string("en_us");
         packet.int(i8, @intCast(scenario.view_distance));
         packet.varint(0);
@@ -998,19 +1018,18 @@ pub const Bot = struct {
     /// How much of a packet the bot reads in play: only its id, its first `peek_maximum` bytes, as
     /// many where it keeps track of items, or all of it. A packet read further than it wants
     /// reads truncated and fails the bot, its frame saved, rather than reading wrong.
-    const Want = enum(u8) { nothing, items, start, whole };
+    const Want = enum(u8) { nothing, start, whole };
 
     /// What the bot wants of each packet, by its id: all that `playPacket` handles.
     const wants = wants: {
         const In = Protocol.play.toClient;
         var table: [256]Want = @splat(.nothing);
         for ([_]In.PacketName{
-            .unload_chunk, .ping_response, .keep_alive,     .ping,                       .update_time,         .login,           .spawn_position,
-            .position,     .spawn_entity,  .entity_destroy, .acknowledge_player_digging, .start_configuration, .kick_disconnect,
+            .forget_level_chunk, .pong_response, .keep_alive,      .ping,             .set_time,          .login,               .set_default_spawn_position,
+            .player_position,    .add_entity,    .remove_entities, .take_item_entity, .block_changed_ack, .start_configuration, .disconnect,
         }) |name| table[@intCast(In.packetId(name))] = .whole;
         // A chunk in the warp scenario is read whole all the same, as its check counts its blocks.
-        for ([_]In.PacketName{ .map_chunk, .chunk_batch_finished, .block_change, .multi_block_change }) |name| table[@intCast(In.packetId(name))] = .start;
-        for ([_]In.PacketName{ .rel_entity_move, .entity_move_look, .entity_teleport, .sync_entity_position }) |name| table[@intCast(In.packetId(name))] = .items;
+        for ([_]In.PacketName{ .level_chunk_with_light, .chunk_batch_finished, .block_update, .section_blocks_update, .explode }) |name| table[@intCast(In.packetId(name))] = .start;
         break :wants table;
     };
 
@@ -1018,21 +1037,20 @@ pub const Bot = struct {
         const In = Protocol.play.toClient;
         const Out = Protocol.play.toServer;
         var buffer: [256]u8 = undefined;
-        if (id == In.packetId(.map_chunk)) {
+        if (id == In.packetId(.level_chunk_with_light)) {
             // The chunk's x and z lead the packet, which the farm check below reads whole.
             const at = reader.bytes[reader.at..];
             if (at.len >= 8) {
                 self.loaded.insert(std.mem.readInt(i32, at[0..4], .big), std.mem.readInt(i32, at[4..8], .big));
-                if (self.view_pending) self.checkView();
                 if (self.ground) |ground| {
                     var heightmaps: Reader = .{ .bytes = at[8..] };
                     try ground.read(std.mem.readInt(i32, at[0..4], .big), std.mem.readInt(i32, at[4..8], .big), &heightmaps);
                 }
             }
             self.counters.add(.chunks, 1);
+            self.checkView();
             self.counters.add(.chunk_bytes, frame_bytes);
             if (self.counters.get(.chunks) == 1) self.counters.mark(.first_chunk_ns, now());
-            if (self.counters.get(.chunks) == scenario.viewChunks()) self.counters.mark(.viewed_ns, now());
             if (worker.swarm.config.kind == .warp) {
                 const tally = try farm.checkChunk(reader.rest(), isCane);
                 // The latest of a chunk sent again replaces what it counted before.
@@ -1043,16 +1061,18 @@ pub const Bot = struct {
                     self.counters.set(.cane_short, self.counters.get(.cane_short) - before.short + tally.short);
                 }
             }
+        } else if (id == In.packetId(.explode)) {
+            self.counters.add(.explosions, 1);
         } else if (id == In.packetId(.chunk_batch_finished)) {
             var packet: Packet = .init(&buffer, Out.packetId(.chunk_batch_received));
             packet.int(u32, @bitCast(chunks_per_tick));
             try self.queue(packet.bytes());
-        } else if (id == In.packetId(.unload_chunk)) {
+        } else if (id == In.packetId(.forget_level_chunk)) {
             self.counters.add(.unloads, 1);
             // The chunk as one long, z above x.
             const value = try reader.int(u64);
             self.loaded.remove(@bitCast(@as(u32, @truncate(value))), @bitCast(@as(u32, @truncate(value >> 32))));
-        } else if (id == In.packetId(.ping_response)) {
+        } else if (id == In.packetId(.pong_response)) {
             const sent: u64 = @bitCast(try reader.int(i64));
             const moment = now();
             if (moment > sent) self.latency.record((moment - sent) / std.time.ns_per_us);
@@ -1065,12 +1085,12 @@ pub const Bot = struct {
             var packet: Packet = .init(&buffer, Out.packetId(.pong));
             packet.int(i32, try reader.int(i32));
             try self.queue(packet.bytes());
-        } else if (id == In.packetId(.update_time)) {
+        } else if (id == In.packetId(.set_time)) {
             self.counters.set(.game_time, @bitCast(try reader.int(i64)));
             self.counters.set(.game_time_ns, now());
         } else if (id == In.packetId(.login)) {
             self.entity = try reader.int(i32);
-        } else if (id == In.packetId(.spawn_position)) {
+        } else if (id == In.packetId(.set_default_spawn_position)) {
             // The dimension it is in, then the block.
             _ = try reader.take(@intCast(try reader.varint()));
             const at = try reader.int(i64);
@@ -1080,9 +1100,9 @@ pub const Bot = struct {
                 @as(f64, @floatFromInt(@as(i64, at << 26) >> 38)) + 0.5,
             };
             self.markJoined();
-        } else if (id == In.packetId(.position)) {
+        } else if (id == In.packetId(.player_position)) {
             try self.teleported(worker, reader);
-        } else if (id == In.packetId(.spawn_entity)) {
+        } else if (id == In.packetId(.add_entity)) {
             const entity = try reader.varint();
             _ = try reader.take(16);
             const kind = try reader.varint();
@@ -1090,59 +1110,36 @@ pub const Bot = struct {
             if (kind == entity_cow) self.counters.add(.cows_seen, 1);
             if (kind == entity_item) {
                 self.counters.add(.items_seen, 1);
-                if (self.item_positions) |positions| {
-                    var at: [3]f64 = undefined;
-                    for (&at) |*axis| axis.* = @bitCast(try reader.int(u64));
-                    try positions.put(worker.swarm.allocator, entity, at);
-                }
+                if (self.item_adds) |adds| try adds.put(worker.swarm.allocator, entity, .{ .ns = now(), .game_time = self.counters.get(.game_time) });
             }
             if (kind == entity_cow and worker.swarm.config.kind == .warp) {
                 var at: [3]f64 = undefined;
                 for (&at) |*axis| axis.* = @bitCast(try reader.int(u64));
                 if (farm.atSummonSpot(at)) self.counters.add(.cows_unmoved, 1);
             }
-        } else if (id == In.packetId(.rel_entity_move) or id == In.packetId(.entity_move_look)) {
-            // Moved by eighths of a block over 512, in a tick.
-            if (self.item_positions) |positions| if (positions.getPtr(try reader.varint())) |at| {
-                var to = at.*;
-                for (&to) |*axis| axis.* += @as(f64, @floatFromInt(try reader.int(i16))) / 4096;
-                self.travelled(at, to);
-            };
-        } else if (id == In.packetId(.entity_teleport) or id == In.packetId(.sync_entity_position)) {
-            if (self.item_positions) |positions| if (positions.getPtr(try reader.varint())) |at| {
-                var to: [3]f64 = undefined;
-                for (&to) |*axis| axis.* = @bitCast(try reader.int(u64));
-                self.travelled(at, to);
-            };
-        } else if (id == In.packetId(.entity_destroy)) {
+        } else if (id == In.packetId(.take_item_entity)) {
+            const collected = try reader.varint();
+            if (try reader.varint() == self.entity) self.pickedUp(collected);
+        } else if (id == In.packetId(.remove_entities)) {
             self.counters.add(.entities_removed, @intCast(@max(0, try reader.varint())));
-        } else if (id == In.packetId(.acknowledge_player_digging)) {
+        } else if (id == In.packetId(.block_changed_ack)) {
             self.counters.add(.acks, 1);
             const sequence: u64 = @intCast(@max(0, try reader.varint()));
             if (sequence > self.counters.get(.acked_sequence)) self.counters.set(.acked_sequence, sequence);
-            // An acknowledgement covers every edit up to its sequence. Edits older than the
-            // window are not timed, as their send times were overwritten.
-            const acked: i32 = @intCast(@min(sequence, @as(u64, @intCast(self.sequence))));
-            const moment = now();
-            while (self.action_timed < acked) {
-                self.action_timed += 1;
-                if (acked - self.action_timed >= action_window) continue;
-                const sent = self.action_sent_ns[@intCast(@mod(self.action_timed, action_window))];
-                if (moment > sent) self.action_latency.record((moment - sent) / std.time.ns_per_us);
-            }
-        } else if (id == In.packetId(.block_change) or id == In.packetId(.multi_block_change)) {
+        } else if (isBlockChange(id)) {
             self.counters.add(.block_changes, 1);
+            // One read only in part, as what it waits for began after it came, holds none of it.
+            if (self.watchesBlocks(worker)) self.sawBlocks(&worker.swarm.watches, id == In.packetId(.block_update), reader) catch |err| if (err != error.Truncated) return err;
         } else if (id == In.packetId(.start_configuration)) {
             var packet: Packet = .init(&buffer, Out.packetId(.configuration_acknowledged));
             try self.queue(packet.bytes());
             self.phase.store(.configuration, .release);
-        } else if (id == In.packetId(.kick_disconnect)) {
+        } else if (id == In.packetId(.disconnect)) {
             self.fail(error.Kicked, reader.rest());
         }
     }
 
     fn teleported(self: *Bot, worker: *Worker, reader: *Reader) !void {
-        const Out = Protocol.play.toServer;
         const teleport = try reader.varint();
         var target: [3]f64 = undefined;
         for (&target) |*axis| axis.* = @bitCast(try reader.int(u64));
@@ -1150,14 +1147,19 @@ pub const Bot = struct {
         const yaw: f32 = @bitCast(try reader.int(u32));
         const pitch: f32 = @bitCast(try reader.int(u32));
         const relative = try reader.int(u32);
+        const before = self.position;
         for (0..3) |axis| self.position[axis] = if (relative & (@as(u32, 1) << @intCast(axis)) != 0) self.position[axis] + target[axis] else target[axis];
         self.yaw = if (relative & 8 != 0) self.yaw + yaw else yaw;
         self.pitch = if (relative & 16 != 0) self.pitch + pitch else pitch;
 
-        var buffer: [64]u8 = undefined;
-        var packet: Packet = .init(&buffer, Out.packetId(.teleport_confirm));
-        packet.varint(teleport);
-        try self.queue(packet.bytes());
+        // A teleport before the first is confirmed goes after it.
+        try self.confirm(true);
+        if (self.spawned) {
+            try self.accept(teleport);
+        } else {
+            self.unconfirmed = teleport;
+            self.unconfirmed_ticks = 1;
+        }
         // The bench has the server move each bot to where its scenario starts, which corrects
         // nothing.
         const swarm = worker.swarm;
@@ -1170,17 +1172,46 @@ pub const Bot = struct {
             self.counters.mark(.placed_ns, now());
             self.view_pending = true;
         }
-        if (placed) self.checkView();
-        if (self.spawned and !placed) {
+        // A correction moves the bot from where it is, by more than a move rounds to.
+        const moved = for (before, self.position) |was, now_at| {
+            if (@abs(was - now_at) > 0.01) break true;
+        } else false;
+        if (self.spawned and !placed and moved) {
             self.counters.add(.corrections, 1);
         } else if (!self.spawned) {
             self.spawned = true;
             self.origin = self.position;
-            packet = .init(&buffer, Out.packetId(.player_loaded));
-            try self.queue(packet.bytes());
             self.markJoined();
         }
-        try self.move(true);
+        self.checkView();
+        // A 26.3 client sends no move after its confirmation, which carries the position, and the
+        // server takes one position a tick at most.
+    }
+
+    /// Confirms a teleport with where it left the bot, as 26.3 does.
+    fn accept(self: *Bot, teleport: i32) !void {
+        var buffer: [64]u8 = undefined;
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.accept_teleportation));
+        packet.varint(teleport);
+        for (self.position) |axis| packet.int(u64, @bitCast(axis));
+        packet.int(u32, @bitCast(self.yaw));
+        packet.int(u32, @bitCast(self.pitch));
+        try self.queue(packet.bytes());
+    }
+
+    /// Confirms the teleport the bot joined with, if it is still to, and says its world is loaded,
+    /// as a client does once it has built it.
+    pub fn confirm(self: *Bot, at_once: bool) !void {
+        const teleport = self.unconfirmed orelse return;
+        if (!at_once and self.unconfirmed_ticks != 0) {
+            self.unconfirmed_ticks -= 1;
+            return;
+        }
+        self.unconfirmed = null;
+        try self.accept(teleport);
+        var buffer: [8]u8 = undefined;
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.player_loaded));
+        try self.queue(packet.bytes());
     }
 
     /// Marks the bot joined once it is in the world and knows the world's spawn, which servers
@@ -1191,9 +1222,11 @@ pub const Bot = struct {
     }
 
     /// Marks the bot as holding its view once every chunk of the view around where it stands is
-    /// loaded, after the server moved it there.
+    /// loaded, chunk by chunk: first wherever it stood, and again after the server moved it where
+    /// its scenario starts. It cannot before it has had as many chunks as a view holds.
     fn checkView(self: *Bot) void {
-        if (!self.view_pending) return;
+        if (self.counters.get(.viewed_ns) != 0 and !self.view_pending) return;
+        if (!self.spawned or self.counters.get(.chunks) < scenario.viewChunks()) return;
         const chunk_x: i32 = @intFromFloat(@floor(self.position[0] / 16));
         const chunk_z: i32 = @intFromFloat(@floor(self.position[2] / 16));
         var missing: u64 = 0;
@@ -1204,6 +1237,8 @@ pub const Bot = struct {
         }
         self.counters.set(.view_missing, missing);
         if (missing != 0) return;
+        if (self.counters.get(.viewed_ns) == 0) self.counters.mark(.viewed_ns, now());
+        if (!self.view_pending) return;
         self.view_pending = false;
         self.counters.mark(.placed_view_ns, now());
     }
@@ -1212,7 +1247,7 @@ pub const Bot = struct {
     pub fn move(self: *Bot, look: bool) !void {
         const Out = Protocol.play.toServer;
         var buffer: [64]u8 = undefined;
-        var packet: Packet = .init(&buffer, if (look) Out.packetId(.position_look) else Out.packetId(.position));
+        var packet: Packet = .init(&buffer, if (look) Out.packetId(.move_player_pos_rot) else Out.packetId(.move_player_pos));
         for (self.position) |axis| packet.int(u64, @bitCast(axis));
         if (look) {
             packet.int(u32, @bitCast(self.yaw));
@@ -1220,14 +1255,6 @@ pub const Bot = struct {
         }
         packet.int(u8, self.flags());
         try self.queue(packet.bytes());
-    }
-
-    /// Counts how far an item moved, from where the bot last knew it to be to `to`, and keeps `to`.
-    fn travelled(self: *Bot, at: *[3]f64, to: [3]f64) void {
-        var squared: f64 = 0;
-        for (at.*, to) |from, next| squared += (next - from) * (next - from);
-        self.counters.add(.item_travel_mm, @intFromFloat(@sqrt(squared) * 1000));
-        at.* = to;
     }
 
     /// Whether the bot is on the ground and walked into something, as its movement says.
@@ -1238,7 +1265,7 @@ pub const Bot = struct {
     /// Tells the server where the bot looks, having not moved.
     pub fn face(self: *Bot) !void {
         var buffer: [16]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.look));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.move_player_rot));
         packet.int(u32, @bitCast(self.yaw));
         packet.int(u32, @bitCast(self.pitch));
         packet.int(u8, self.flags());
@@ -1248,16 +1275,15 @@ pub const Bot = struct {
     /// Tells the server only whether the bot is on the ground, having neither moved nor turned.
     pub fn stand(self: *Bot) !void {
         var buffer: [8]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.flying));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.move_player_status_only));
         packet.int(u8, self.flags());
         try self.queue(packet.bytes());
     }
 
-    /// Swings the main hand at nothing.
+    /// Swings the main hand at nothing, which a 26.3 client tells as a punch with no hand.
     pub fn swing(self: *Bot) !void {
         var buffer: [8]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.arm_animation));
-        packet.varint(0);
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.punch));
         try self.queue(packet.bytes());
     }
 
@@ -1265,7 +1291,7 @@ pub const Bot = struct {
     /// message before it.
     pub fn chat(self: *Bot, message: []const u8) !void {
         var buffer: [128]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.chat_message));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.chat));
         packet.string(message);
         var time: linux.timespec = undefined;
         _ = linux.clock_gettime(.REALTIME, &time);
@@ -1288,27 +1314,74 @@ pub const Bot = struct {
         try self.queue(packet.bytes());
     }
 
-    /// Uses the empty hand, which vanilla acknowledges in the player's tick and otherwise ignores,
-    /// so every scenario times how long a player's action takes to be handled and heard back from,
-    /// without changing the world. About once a second, at a random moment rather than on the
-    /// bot's own tick, as a player's actions come at any moment of the server's tick: on the
-    /// bot's tick, which keeps the same rate as the server's, every action would wait the same.
+    /// Places a stone block a little above its head, which the server tells every player in view of,
+    /// and breaks it again once it is told, so every scenario times a change to the world each
+    /// player sees. About once a second, at a random moment rather than on the bot's own tick, as
+    /// a player's actions come at any moment of the server's tick: on the bot's tick, which keeps
+    /// the same rate as the server's, every action would wait the same. One the server never
+    /// shows counts as taking as long as the bot waited for it.
     pub fn act(self: *Bot, moment: u64) !void {
         self.action_due_ns = moment + std.time.ns_per_s / 2 + self.random.random().uintLessThan(u64, std.time.ns_per_s);
-        self.sequence += 1;
-        self.action_sent_ns[@intCast(@mod(self.sequence, action_window))] = now();
-        var buffer: [32]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.use_item));
-        packet.varint(0);
-        packet.varint(self.sequence);
-        packet.int(u32, @bitCast(self.yaw));
-        packet.int(u32, @bitCast(self.pitch));
-        try self.queue(packet.bytes());
+        if (self.mark_sent_ns != 0) {
+            if (moment - self.mark_sent_ns < mark_patience_ns) return;
+            self.action_latency.record((moment - self.mark_sent_ns) / std.time.ns_per_us);
+            self.mark_sent_ns = 0;
+        }
+        // Held again each time, as the item loop's player drops what it holds.
+        try self.hold(item_stone);
+        // A cell of its own above it, by its index, of the 196 within reach from two to five blocks
+        // over its feet: bots that stand together, as at spawn, place their blocks apart.
+        const cell: i32 = @intCast(self.index % 196);
+        self.mark_at = .{
+            @as(i32, @intFromFloat(@floor(self.position[0]))) + @mod(cell, 7) - 3,
+            @as(i32, @intFromFloat(@floor(self.position[1]))) + 2 + @divFloor(cell, 49),
+            @as(i32, @intFromFloat(@floor(self.position[2]))) + @mod(@divFloor(cell, 7), 7) - 3,
+        };
+        // Placed on the air it clicks, which a block takes the place of, or on top of it where
+        // something is already there.
+        try self.useOn(self.mark_at);
+        self.mark_sent_ns = now();
+    }
+
+    /// Whether the bot reads block changes whole: while it waits to see its own block, or the
+    /// bench waits to see blocks set.
+    fn watchesBlocks(self: *const Bot, worker: *const Worker) bool {
+        return self.mark_sent_ns != 0 or !worker.swarm.watches.done();
+    }
+
+    /// What the bot was told of a block, which may be the one it placed.
+    fn sawBlock(self: *Bot, position: [3]i32, state: u32) !void {
+        if (self.mark_sent_ns == 0 or state >= Version.Registry.block_state_to_block.len or Version.Registry.block_state_to_block[state] != stone_block) return;
+        if (position[0] != self.mark_at[0] or position[2] != self.mark_at[2] or position[1] - self.mark_at[1] > 1 or position[1] < self.mark_at[1]) return;
+        self.action_latency.record((now() - self.mark_sent_ns) / std.time.ns_per_us);
+        self.mark_sent_ns = 0;
+        try self.breakBlock(position);
+    }
+
+    /// Tells the watches and the bot itself what a block update or a section's block updates set.
+    fn sawBlocks(self: *Bot, watches: *Watches, single: bool, reader: *Reader) !void {
+        if (single) {
+            const packed_position: i64 = @bitCast(try reader.int(u64));
+            const position: [3]i32 = .{ @intCast(packed_position >> 38), @intCast(packed_position << 52 >> 52), @intCast(packed_position << 26 >> 38) };
+            const state: u32 = @intCast(try reader.varint());
+            watches.saw(position, state);
+            return self.sawBlock(position, state);
+        }
+        const section: i64 = @bitCast(try reader.int(u64));
+        const base: [3]i32 = .{ @intCast((section >> 42) * 16), @intCast((section << 44 >> 44) * 16), @intCast((section << 22 >> 42) * 16) };
+        const count = try reader.varint();
+        for (0..@intCast(count)) |_| {
+            const entry = try reader.varlong();
+            const position: [3]i32 = .{ base[0] + @as(i32, @intCast(entry >> 8 & 15)), base[1] + @as(i32, @intCast(entry & 15)), base[2] + @as(i32, @intCast(entry >> 4 & 15)) };
+            const state: u32 = @intCast(entry >> 12);
+            watches.saw(position, state);
+            try self.sawBlock(position, state);
+        }
     }
 
     pub fn endTick(self: *Bot) !void {
         var buffer: [8]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.tick_end));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.client_tick_end));
         try self.queue(packet.bytes());
     }
 
@@ -1318,17 +1391,67 @@ pub const Bot = struct {
         self.flying = true;
         self.on_ground = false;
         var buffer: [8]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.abilities));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.player_abilities));
         packet.int(i8, 2);
         try self.queue(packet.bytes());
+    }
+
+    /// Counts a tracer the bot picked up, and its lap if it came round the loop.
+    fn pickedUp(self: *Bot, collected: i32) void {
+        self.counters.add(.tracer_pickups, 1);
+        const adds = self.item_adds orelse return;
+        const added = (adds.fetchRemove(collected) orelse return).value;
+        if (self.counters.get(.game_time) -| added.game_time < items.lap_ticks_least) return;
+        self.counters.add(.laps, 1);
+        self.counters.add(.lap_ns, now() -| added.ns);
+    }
+
+    /// Drops a new tracer while fewer than the loop keeps are in it, once the loop has items, and
+    /// empties the inventory of those it picked up now and then, as a creative player may.
+    pub fn tendTracers(self: *Bot) !void {
+        if (self.counters.get(.items_seen) == 0) return;
+        const drops = self.counters.get(.tracer_drops);
+        const pickups = self.counters.get(.tracer_pickups);
+        var buffer: [32]u8 = undefined;
+        if (pickups - self.tracer_cleared >= 16) {
+            self.tracer_cleared = pickups;
+            for (9..45) |slot| {
+                var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.set_creative_mode_slot));
+                packet.int(i16, @intCast(slot));
+                packet.varint(0);
+                try self.queue(packet.bytes());
+            }
+        }
+        if (drops -| pickups >= items.tracers) return;
+        var held: Packet = .init(&buffer, Protocol.play.toServer.packetId(.set_creative_mode_slot));
+        held.int(i16, 36);
+        held.varint(1);
+        held.varint(item_tracer);
+        held.varint(0);
+        held.varint(0);
+        try self.queue(held.bytes());
+        // Drops what the hand holds, as the drop key does with control held: status 4 from 26.3,
+        // which put changing the face a block breaks from at 1.
+        var drop: Packet = .init(&buffer, Protocol.play.toServer.packetId(.player_action));
+        drop.varint(4);
+        drop.int(i64, 0);
+        drop.int(i8, 0);
+        drop.varint(0);
+        try self.queue(drop.bytes());
+        self.counters.add(.tracer_drops, 1);
     }
 
     /// Puts a stack of `item` in the first hotbar slot, the one a new player holds.
     pub fn stock(self: *Bot, item: i32) !void {
         if (self.stocked) return;
         self.stocked = true;
+        try self.hold(item);
+    }
+
+    /// Puts a stack of `item` in the first hotbar slot, held or not before.
+    fn hold(self: *Bot, item: i32) !void {
         var buffer: [32]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.set_creative_slot));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.set_creative_mode_slot));
         packet.int(i16, 36);
         packet.varint(64);
         packet.varint(item);
@@ -1339,10 +1462,15 @@ pub const Bot = struct {
 
     /// Places the held block on the top face of the block at `below`.
     pub fn place(self: *Bot, below: [3]i32) !void {
+        try self.useOn(below);
+        self.counters.add(.edits, 1);
+    }
+
+    /// Uses the held block on the top face of the block at `below`.
+    fn useOn(self: *Bot, below: [3]i32) !void {
         self.sequence += 1;
-        self.action_sent_ns[@intCast(@mod(self.sequence, action_window))] = now();
         var buffer: [64]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.block_place));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.use_item_on));
         packet.varint(0);
         packet.int(i64, blockPosition(below));
         packet.varint(1);
@@ -1353,21 +1481,23 @@ pub const Bot = struct {
         packet.boolean(false);
         packet.varint(self.sequence);
         try self.queue(packet.bytes());
-        self.counters.add(.edits, 1);
     }
 
     /// Breaks the block at `at`, which a creative player does at the first hit.
     pub fn dig(self: *Bot, at: [3]i32) !void {
+        try self.breakBlock(at);
+        self.counters.add(.edits, 1);
+    }
+
+    fn breakBlock(self: *Bot, at: [3]i32) !void {
         self.sequence += 1;
-        self.action_sent_ns[@intCast(@mod(self.sequence, action_window))] = now();
         var buffer: [32]u8 = undefined;
-        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.block_dig));
+        var packet: Packet = .init(&buffer, Protocol.play.toServer.packetId(.player_action));
         packet.varint(0);
         packet.int(i64, blockPosition(at));
         packet.int(i8, 1);
         packet.varint(self.sequence);
         try self.queue(packet.bytes());
-        self.counters.add(.edits, 1);
     }
 };
 
@@ -1432,7 +1562,7 @@ const Worker = struct {
     const Request = enum(u2) { receive, send, connect, alarm };
 
     fn tag(index: u64, request: Request) u64 {
-        return index << 2 | @intFromEnum(request);
+        return index << 2 | @backingInt(request);
     }
 
     fn run(self: *Worker) void {
@@ -1444,9 +1574,9 @@ const Worker = struct {
             std.log.warn("bots run a plain ring, as the kernel refused one of their own: {s}", .{@errorName(deferred)});
             break :plain linux.IoUring.init(self.ring_entries, 0);
         } catch |err| {
-                for (swarm.bots[self.first..self.last]) |*bot| bot.fail(err, "could not set up its worker's ring");
-                return;
-            };
+            for (swarm.bots[self.first..self.last]) |*bot| bot.fail(err, "could not set up its worker's ring");
+            return;
+        };
         defer self.ring.deinit();
         var next_tick = swarm.started_ns;
         var next_join: u64 = std.math.maxInt(u64);
@@ -1622,7 +1752,7 @@ const Worker = struct {
     }
 
     fn complete(self: *Worker, completion: linux.io_uring_cqe) void {
-        const request: Request = @enumFromInt(completion.user_data & 3);
+        const request: Request = @fromBackingInt(@intCast(completion.user_data & 3));
         const index = completion.user_data >> 2;
         if (request == .alarm) {
             if (index == self.alarm) self.alarm = std.math.maxInt(u64);
@@ -1649,7 +1779,7 @@ const Worker = struct {
             },
             .receive => {
                 // Nothing arrived since the last read.
-                if (result == -@as(i32, @intFromEnum(linux.E.AGAIN))) return;
+                if (result == -@as(i32, @backingInt(linux.E.AGAIN))) return;
                 if (result < 0) return bot.fail(error.ReadFailed, "receive failed");
                 if (result == 0) return bot.fail(error.ConnectionClosed, @errorName(error.ConnectionClosed));
                 // A read that filled its room may have left more, which it reads at once.
@@ -1668,6 +1798,111 @@ const Worker = struct {
     }
 };
 
+/// Blocks the bench waits to see set, by what the bots are told: a fill counts as done once a bot
+/// saw each of its corners become its block, which every server tells the players in view. A
+/// corner a later fill covers waits for the later block. An air corner is waited for only where
+/// an earlier fill put a block, as air set on air changes nothing a server sends.
+pub const Watches = struct {
+    pub const most = 64;
+    const Box = struct { from: [3]i32, to: [3]i32, block: u16 };
+    const Watch = struct { position: [3]i32, block: u16, seen: std.atomic.Value(bool) = .init(false) };
+
+    boxes: [most]Box = undefined,
+    box_count: usize = 0,
+    watches: [most]Watch = undefined,
+    /// Watches the bots look at, published after each is written.
+    count: std.atomic.Value(usize) = .init(0),
+    unseen: std.atomic.Value(usize) = .init(0),
+
+    /// Starts a batch of fills, forgetting the last.
+    pub fn clear(self: *Watches) void {
+        self.count.store(0, .release);
+        self.unseen.store(0, .release);
+        self.box_count = 0;
+    }
+
+    /// Waits for a fill of `from` to `to` with `name`, a block or a state of it, after the
+    /// batch's fills before it.
+    pub fn fill(self: *Watches, from: [3]i32, to: [3]i32, name: []const u8) !void {
+        const block = try blockNamed(name);
+        const air = blockNamed("minecraft:air") catch unreachable;
+        const box: Box = .{ .from = .{ @min(from[0], to[0]), @min(from[1], to[1]), @min(from[2], to[2]) }, .to = .{ @max(from[0], to[0]), @max(from[1], to[1]), @max(from[2], to[2]) }, .block = block };
+        // Watches it covers wait for it now, which it changes, air or not.
+        const count = self.count.load(.acquire);
+        for (self.watches[0..count]) |*each| if (inside(box, each.position)) {
+            each.block = block;
+            if (each.seen.swap(false, .acq_rel)) _ = self.unseen.fetchAdd(1, .release);
+        };
+        for ([_][3]i32{ box.from, box.to }) |corner| {
+            if (self.watching(corner)) continue;
+            if (block == air and !self.covered(corner)) continue;
+            if (self.count.load(.acquire) == most) return error.TooManyWatches;
+            const index = self.count.load(.acquire);
+            self.watches[index] = .{ .position = corner, .block = block };
+            _ = self.unseen.fetchAdd(1, .release);
+            self.count.store(index + 1, .release);
+        }
+        if (self.box_count == most) return error.TooManyWatches;
+        self.boxes[self.box_count] = box;
+        self.box_count += 1;
+    }
+
+    pub fn done(self: *const Watches) bool {
+        return self.unseen.load(.acquire) == 0;
+    }
+
+    /// What a bot was told: the block at `position` is now `state`.
+    pub fn saw(self: *Watches, position: [3]i32, state: u32) void {
+        const blocks = Version.Registry.block_state_to_block;
+        if (state >= blocks.len) return;
+        for (self.watches[0..self.count.load(.acquire)]) |*each| {
+            if (!std.meta.eql(each.position, position) or each.block != blocks[state]) continue;
+            if (!each.seen.swap(true, .acq_rel)) _ = self.unseen.fetchSub(1, .release);
+        }
+    }
+
+    fn watching(self: *const Watches, position: [3]i32) bool {
+        for (self.watches[0..self.count.load(.acquire)]) |*each| if (std.meta.eql(each.position, position)) return true;
+        return false;
+    }
+
+    fn covered(self: *const Watches, position: [3]i32) bool {
+        for (self.boxes[0..self.box_count]) |box| if (inside(box, position)) return true;
+        return false;
+    }
+
+    fn inside(box: Box, position: [3]i32) bool {
+        for (0..3) |axis| if (position[axis] < box.from[axis] or position[axis] > box.to[axis]) return false;
+        return true;
+    }
+
+    /// The block a fill names, by a state of it or by the block, as /fill takes either.
+    fn blockNamed(name: []const u8) !u16 {
+        const registry = Version.Registry;
+        const bare = name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
+        for (registry.block_state_names, 0..) |each, state| {
+            const each_bare = each[0 .. std.mem.indexOfScalar(u8, each, '[') orelse each.len];
+            if (std.mem.eql(u8, each_bare, bare)) return registry.block_state_to_block[state];
+        }
+        return error.UnknownBlock;
+    }
+};
+
+test "a fill is seen by its corners, the later fill's block where it covers one" {
+    var watches: Watches = .{};
+    try watches.fill(.{ 0, 0, 0 }, .{ 4, 0, 4 }, "minecraft:glass");
+    try watches.fill(.{ 4, 0, 4 }, .{ 4, 0, 4 }, "minecraft:air");
+    try watches.fill(.{ 10, 0, 10 }, .{ 12, 0, 12 }, "minecraft:air");
+    try std.testing.expectEqual(@as(usize, 2), watches.count.load(.acquire));
+    const glass: u32 = @intCast(Version.Registry.blockStateId("minecraft:glass").?);
+    const air: u32 = @intCast(Version.Registry.blockStateId("minecraft:air").?);
+    watches.saw(.{ 0, 0, 0 }, glass);
+    watches.saw(.{ 4, 0, 4 }, glass);
+    try std.testing.expect(!watches.done());
+    watches.saw(.{ 4, 0, 4 }, air);
+    try std.testing.expect(watches.done());
+}
+
 pub const Swarm = struct {
     allocator: std.mem.Allocator,
     config: Configuration,
@@ -1684,6 +1919,8 @@ pub const Swarm = struct {
     from: usize = 0,
     /// The ground wandering bots walk on, which they share.
     ground: ?*Ground = null,
+    /// Blocks the bench waits for the bots to see set.
+    watches: Watches = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, bots: usize, threads: usize) !*Swarm {
         assert(bots > 0 and threads > 0);
@@ -1712,9 +1949,9 @@ pub const Swarm = struct {
                 .ground = self.ground,
             };
             if (config.kind == .@"item-loop") {
-                const positions = try allocator.create(std.AutoHashMapUnmanaged(i32, [3]f64));
-                positions.* = .empty;
-                bot.item_positions = positions;
+                const adds = try allocator.create(std.AutoHashMapUnmanaged(i32, Added));
+                adds.* = .empty;
+                bot.item_adds = adds;
             }
             bot.name_len = @intCast((try std.fmt.bufPrint(&bot.name, "bot_{d}", .{index})).len);
         }
@@ -1953,6 +2190,16 @@ const Reader = struct {
         return value;
     }
 
+    fn varlong(self: *Reader) !u64 {
+        var value: u64 = 0;
+        for (0..10) |index| {
+            const byte = (try self.take(1))[0];
+            value |= @as(u64, byte & 0x7f) << @intCast(7 * index);
+            if (byte & 0x80 == 0) return value;
+        }
+        return error.InvalidVarlong;
+    }
+
     fn string(self: *Reader) ![]const u8 {
         const length = try self.varint();
         if (length < 0) return error.InvalidString;
@@ -2031,11 +2278,11 @@ test "frames read the same whole, however they arrive and however little of each
         var body: [9000]u8 = undefined;
         random.bytes(&body);
         const id: i32, const length: usize = switch (random.uintLessThan(u32, 40)) {
-            0 => .{ In.packetId(.map_chunk), random.intRangeAtMost(usize, 8, body.len) },
+            0 => .{ In.packetId(.level_chunk_with_light), random.intRangeAtMost(usize, 8, body.len) },
             1...8 => .{ In.packetId(.keep_alive), 8 },
-            else => .{ In.packetId(.rel_entity_move), random.uintAtMost(usize, if (index % 50 == 0) 600 else 12) },
+            else => .{ In.packetId(.move_entity_pos), random.uintAtMost(usize, if (index % 50 == 0) 600 else 12) },
         };
-        if (id == In.packetId(.map_chunk)) chunks += 1 else if (id == In.packetId(.keep_alive)) alives += 1 else moves += 1;
+        if (id == In.packetId(.level_chunk_with_light)) chunks += 1 else if (id == In.packetId(.keep_alive)) alives += 1 else moves += 1;
         var header: [16]u8 = undefined;
         // The compressed length, zero as no packet is, then the id.
         header[0] = 0;
@@ -2081,7 +2328,7 @@ test "frames read the same whole, however they arrive and however little of each
         try std.testing.expectEqual(cfb8.lead, bot.filled);
         try std.testing.expectEqual(chunks, bot.counters.get(.chunks));
         try std.testing.expectEqual(alives, bot.counters.get(.keepalives));
-        try std.testing.expectEqual(moves, bot.play[@intCast(In.packetId(.rel_entity_move))].count);
+        try std.testing.expectEqual(moves, bot.play[@intCast(In.packetId(.move_entity_pos))].count);
         try std.testing.expectEqual(chunks + alives + moves, bot.counters.get(.packets_in));
         try std.testing.expectEqual(@as(?u32, null), worker.overflow_owner);
     }
@@ -2143,4 +2390,26 @@ test "a failed bot says what it was doing, however large its numbers" {
     bot.fail(error.WriteFailed, "write failed");
     try std.testing.expect(std.mem.startsWith(u8, bot.stateText(), "configuration, spawned false"));
     try std.testing.expect(std.mem.endsWith(u8, bot.stateText(), " B"));
+}
+
+fn isBlockChange(id: i32) bool {
+    const In = Protocol.play.toClient;
+    return id == In.packetId(.block_update) or id == In.packetId(.section_blocks_update);
+}
+
+/// The UUID an offline server gives a player by name, as every server in the bench runs offline.
+pub fn offlineUuid(name: []const u8) u128 {
+    var md5 = std.crypto.hash.Md5.init(.{});
+    md5.update("OfflinePlayer:");
+    md5.update(name);
+    var digest: [16]u8 = undefined;
+    md5.final(&digest);
+    digest[6] = (digest[6] & 0x0f) | 0x30;
+    digest[8] = (digest[8] & 0x3f) | 0x80;
+    return std.mem.readInt(u128, &digest, .big);
+}
+
+test "a player's offline UUID is the one every offline server gives it" {
+    // Notch's offline UUID.
+    try std.testing.expectEqual(@as(u128, 0xb50ad385829d3141a2167e7d7539ba7f), offlineUuid("Notch"));
 }

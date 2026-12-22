@@ -27,6 +27,8 @@ pub const Options = struct {
     /// Another dimension to generate into the existing world, like minecraft:the_nether.
     dimension: ?[]const u8 = null,
     cpus: []const u8,
+    /// The Java server's heap, in MB, in place of its share of the machine.
+    java_heap_mb: ?u64 = null,
 };
 
 /// The bench repository's directory for the world generated.
@@ -44,7 +46,7 @@ pub fn generate(allocator: std.mem.Allocator, io: std.Io, root: []const u8, opti
         .directory = directory,
         .players = 1,
         .cpus = options.cpus,
-        .metrics = "",
+        .java_heap_mb = options.java_heap_mb,
         .terrain = options.terrain,
         .generating = true,
     });

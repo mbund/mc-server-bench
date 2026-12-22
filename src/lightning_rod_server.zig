@@ -10,60 +10,50 @@ const vanilla = @import("lightning_rod_vanilla_1_21_6");
 const chunks = @import("chunks");
 const Chunks = chunks.Chunks;
 const Domains = @import("domains").domains.Domains;
-const farm = @import("farm.zig");
-const items = @import("items.zig");
 const Players = @import("players").players.Players;
 const Streaming = @import("terrain").streaming.Streaming;
 const connection_plugins = @import("connection").plugins;
 const LoginEncryption = @import("connection").session_encryption.LoginEncryption;
-const java = @import("minecraft_java");
 const config = @import("config.zig");
+const linux = std.os.linux;
 
 pub const std_options: std.Options = .{ .log_level = .info };
 
 pub fn main(init: std.process.Init) !void {
     const startup = profile.Startup.capture(init.io);
-    var memory = lightning_rod.Memory.init(lightning_rod.system.huge_page_allocator, init.io);
+    var memory = lightning_rod.Memory.init(std.heap.page_allocator, init.io);
     defer memory.deinit();
     const allocator = memory.allocator("bootstrap");
-    // The bench passes the room it gives every server for the run, room for the most cows or
-    // items it summons, and whether sessions are encrypted.
+    // The bench passes the room it gives every server for the run, and room for the most cows or
+    // items it summons.
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
-    if (arguments.len != 4) return error.MissingArguments;
+    if (arguments.len != 3) return error.MissingArguments;
     const max_players = try std.fmt.parseInt(usize, arguments[1], 10);
     const cows = try std.fmt.parseInt(usize, arguments[2], 10);
-    const encrypted = std.mem.eql(u8, arguments[3], "encrypted");
-    if (!encrypted and !std.mem.eql(u8, arguments[3], "plain")) return error.InvalidArguments;
-    // Entity memory for the most cows, at four times the 2 KiB each takes: 8192 cows use 15 of
-    // the default's 64 MiB.
-    const default_entities: vanilla.Entities.Configuration = .{};
-    const entity_memory = @max(default_entities.memory, cows * 8 * 1024);
+    // Entity memory for the players, and for the most cows at four times the 2 KiB each takes:
+    // 8192 cows use 15 of the default's 64 MiB.
+    var entity_configuration = vanilla.Entities.Configuration.forPlayers(max_players);
+    entity_configuration.memory = @max(entity_configuration.memory, entity_configuration.player_memory + cows * 8 * 1024);
 
     const gameplay = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(vanilla.plugins(), .{
-            // Visibility culling and one column past the view, the ring vanilla sends so every
-            // column in view has its neighbours.
-            lightning_rod.plugin.configured(Streaming, .{ .prefetch = 1, .hull = true }),
+            // One column past the view, the ring vanilla sends so every column in view has its
+            // neighbours.
+            lightning_rod.plugin.configured(Streaming, .{ .prefetch = 1 }),
             lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = max_players, .render_distance = config.view_distance, .simulation_distance = config.simulation_distance }),
             lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(max_players)),
-            lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration{ .memory = entity_memory }),
+            lightning_rod.plugin.configured(vanilla.Entities, entity_configuration),
         }),
-        lightning_rod.plugin.configured(Cows, Cows.Configuration{}),
-        lightning_rod.plugin.configured(Items, Items.Configuration{}),
-        lightning_rod.plugin.configured(Teleports, Teleports.Configuration{}),
         lightning_rod.plugin.configured(lightning_rod.TickRate, lightning_rod.TickRate.Configuration{}),
-        lightning_rod.plugin.configured(Farm, Farm.Configuration{}),
+        lightning_rod.plugin.configured(Console, Console.Configuration{}),
     });
     var protocols = try protocol_set.Default.init(allocator);
     defer protocols.deinit(allocator);
-    // Sessions are encrypted, as on any server open to the internet, without asking Mojang who
-    // players are, unless the bench turns encryption off to measure everything else.
-    var key = try java.RsaPrivateKey.init(@import("encryption_key").der);
-    defer key.deinit();
+    // In offline mode, unencrypted, as every server in the bench runs.
     const network = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.configured(protocol_set.Handshake, protocol_set.Handshake.Configuration{}),
         lightning_rod.plugin.replace(connection_plugins(&protocols), .{
-            lightning_rod.plugin.configured(LoginEncryption, LoginEncryption.Configuration{ .key = if (encrypted) &key else null }),
+            lightning_rod.plugin.configured(LoginEncryption, LoginEncryption.Configuration{ .key = null }),
         }),
     });
     try profile.Server(@TypeOf(gameplay), protocol_set.Endpoint, @TypeOf(network), sessions.SingleSimulation).run(&memory, init, .{
@@ -73,298 +63,249 @@ pub fn main(init: std.process.Init) !void {
             .protocols = &protocols,
             .router = .{},
             .max_players = max_players,
-            .input_burst_slots = 2,
-            .decode_slots = 2,
+            .settings = .{ .input_burst_slots = 2, .decode_slots = 2 },
             .endpoints = &.{.{ .id = 0, .connections = max_players }},
             // Vanilla's default threshold.
             .compression_threshold = 256,
             .address = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = config.port } },
         },
-        .metrics_export = .{ .directory = config.metrics },
         .startup = startup,
         .storage_path = config.world,
     }, .{});
 }
 
-/// Builds the warp scenario's farm and runs its ticks back to back, as the commands and /tick
-/// sprint do on the servers with a console: once the bench writes the farm file, it forces the
-/// farm's columns to tick, places the same blocks the fills do and the same cows, and writes
-/// that it is built; once the bench writes the warp file, it sprints that many ticks and writes
-/// how many ran.
-const Farm = struct {
-    pub const id = "mc_server_bench:farm";
+/// The console every other server in the bench reads its commands from: the bench writes the
+/// same lines to Lightning Rod's standard input as to theirs, and this carries out the ones the
+/// bench sends, as vanilla's commands do, a tick's worth of lines a tick. What a console answers,
+/// only the game time is read, so only that is written back, in vanilla's words.
+const Console = struct {
+    pub const id = "mc_server_bench:console";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { chunks: *Chunks, mobs: *vanilla.Mobs, cow: *vanilla.Cow, domains: *Domains, worlds: *vanilla.VanillaWorlds, tick_rate: *lightning_rod.TickRate };
+    pub const Dependencies = struct {
+        players: *Players,
+        blocks: *vanilla.WorldBlocks,
+        dropped: *vanilla.ItemEntities,
+        inventories: @FieldType(vanilla.ItemEntities.Dependencies, "inventories"),
+        mobs: *vanilla.Mobs,
+        cow: *vanilla.Cow,
+        tnt: *vanilla.Tnt,
+        domains: *Domains,
+        worlds: *vanilla.VanillaWorlds,
+        tick_rate: *lightning_rod.TickRate,
+        time: *vanilla.Time,
+        metrics: *lightning_rod.metrics.Registry,
+    };
+
+    /// Ticks a `tick query` answers over, as vanilla keeps.
+    const tick_samples = 100;
+
+    /// The most blocks one fill sets, as vanilla's /fill allows.
+    const fill_most = 32768;
+    /// Items summoned in a tick go to the entities together.
+    const spawn_batch = 128;
 
     deps: Dependencies,
-    ticks: u64 = 0,
-    stage: enum { waiting, forced, built, warping, done } = .waiting,
-    warp_from: u64 = 0,
+    /// What came in and is not yet carried out, a line at a time.
+    input: []u8,
+    held: usize = 0,
+    edits: []vanilla.BlockEdit,
+    spawns: []vanilla.ItemEntities.Spawn,
+    spawned: []u64,
+    pending: usize = 0,
+    /// The wall time of each of the latest ticks, from its start to its end, as the host times
+    /// every tick, and how many ticks it timed when last read.
+    tick_ns: [tick_samples]u64 = @splat(0),
+    ticks_timed: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Farm {
-        const self = try allocator.create(Farm);
-        self.* = .{ .deps = deps };
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Console {
+        const self = try allocator.create(Console);
+        self.* = .{
+            .deps = deps,
+            .input = try allocator.alloc(u8, 4 << 20),
+            .edits = try allocator.alloc(vanilla.BlockEdit, fill_most),
+            .spawns = try allocator.alloc(vanilla.ItemEntities.Spawn, spawn_batch),
+            .spawned = try allocator.alloc(u64, spawn_batch),
+        };
+        // Read without waiting, as a tick never waits for its console.
+        const flags = linux.fcntl(0, linux.F.GETFL, 0);
+        _ = linux.fcntl(0, linux.F.SETFL, flags | @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
         return self;
     }
 
-    pub fn tick(self: *Farm, io: std.Io) !void {
-        self.ticks += 1;
-        switch (self.stage) {
-            .waiting => {
-                if (self.ticks % 5 != 0) return;
-                std.Io.Dir.cwd().access(io, config.farm_file, .{}) catch return;
-                const world = self.deps.worlds.overworld;
-                var x = farm.chunk_min[0];
-                while (x <= farm.chunk_max[0]) : (x += 1) {
-                    var z = farm.chunk_min[1];
-                    while (z <= farm.chunk_max[1]) : (z += 1) try self.deps.domains.force(.{ .world = world, .x = x, .z = z });
-                }
-                try self.place();
-                self.stage = .forced;
-            },
-            // Cows come once the farm's columns tick, as a summon does in loaded chunks.
-            .forced => {
-                const world = self.deps.worlds.overworld;
-                var x = farm.chunk_min[0];
-                while (x <= farm.chunk_max[0]) : (x += 1) {
-                    var z = farm.chunk_min[1];
-                    while (z <= farm.chunk_max[1]) : (z += 1) if (!self.deps.domains.ticks(.{ .world = world, .x = x, .z = z })) return;
-                }
-                // As /summon does: facing south, with the spawn a mob finalizes.
-                for (0..farm.cows) |index| _ = try self.deps.mobs.spawn(.{ .species = self.deps.cow.species, .world = world, .position = farm.cowPosition(index), .yaw = 0 });
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config.farm_built_file, .data = "built\n" });
-                self.stage = .built;
-            },
-            .built => {
-                if (self.ticks % 5 != 0) return;
-                var buffer: [32]u8 = undefined;
-                const text = std.Io.Dir.cwd().readFile(io, config.warp_file, &buffer) catch return;
-                const ticks = std.fmt.parseInt(u64, std.mem.trim(u8, text, " \n"), 10) catch return;
-                self.deps.tick_rate.sprint(ticks);
-                self.warp_from = self.ticks;
-                self.stage = .warping;
-            },
-            .warping => {
-                if (self.deps.tick_rate.sprinting()) return;
-                var buffer: [32]u8 = undefined;
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config.warped_file, .data = try std.fmt.bufPrint(&buffer, "{d}\n", .{self.ticks - self.warp_from}) });
-                self.stage = .done;
-            },
-            .done => {},
+    pub fn tick(self: *Console) !void {
+        // The host times a tick once it ended, so each tick reads the one before it.
+        if (self.deps.metrics.find("server.tick")) |timed| if (timed.count > self.ticks_timed) {
+            self.tick_ns[timed.count % tick_samples] = timed.value;
+            self.ticks_timed = timed.count;
+        };
+        const got = linux.read(0, self.input[self.held..].ptr, self.input.len - self.held);
+        if (linux.errno(got) == .SUCCESS) self.held += got;
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, self.input[0..self.held], start, '\n')) |end| {
+            const line = std.mem.trim(u8, self.input[start..end], " \r");
+            // A player not yet in its world is moved once it is, with the lines after it waiting.
+            if (!try self.run(line)) break;
+            start = end + 1;
         }
+        try self.flushSpawns();
+        std.mem.copyForwards(u8, self.input, self.input[start..self.held]);
+        self.held -= start;
     }
 
-    /// The farm's blocks: the ground, water and fence first, then the cane, so no cane is ever
-    /// placed without the water beside it.
-    fn place(self: *Farm) !void {
+    /// Carries out a line, false where it must wait for a later tick.
+    fn run(self: *Console, line: []const u8) !bool {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        const verb = words.next() orelse return true;
+        const done = self.dispatch(verb, &words) catch |err| {
+            std.log.warn("event=console_failed line=\"{s}\" error={s}", .{ line, @errorName(err) });
+            return true;
+        };
+        return done;
+    }
+
+    fn dispatch(self: *Console, verb: []const u8, words: *std.mem.TokenIterator(u8, .scalar)) !bool {
         const world = self.deps.worlds.overworld;
-        const sand = try state("minecraft:sand");
-        const water = try state("minecraft:water[level=0]");
-        const cane = try state("minecraft:sugar_cane[age=0]");
-        for ([_]bool{ false, true }) |canes| {
-            var x = farm.block_min[0];
-            while (x <= farm.block_max[0]) : (x += 1) {
-                var z = farm.block_min[1];
-                while (z <= farm.block_max[1]) : (z += 1) {
-                    const ground: chunks.Position = .{ .x = x, .y = farm.ground_y, .z = z };
-                    const above: chunks.Position = .{ .x = x, .y = farm.cane_y, .z = z };
-                    switch (farm.cell(x, z)) {
-                        .cane => if (canes) try self.deps.chunks.setBlock(world, above, cane) else try self.deps.chunks.setBlock(world, ground, sand),
-                        .sand => if (!canes) try self.deps.chunks.setBlock(world, ground, sand),
-                        .water => if (!canes) try self.deps.chunks.setBlock(world, ground, water),
-                        .fence => if (!canes) try self.deps.chunks.setBlock(world, above, try fence(x, z)),
+        if (std.mem.eql(u8, verb, "tp")) {
+            const name = words.next() orelse return error.InvalidCommand;
+            const at = try position(words);
+            const player = self.find(name) orelse return false;
+            if (!player.inWorld()) return false;
+            try self.deps.players.teleport(player, player.world, .{ .x = at[0], .y = at[1], .z = at[2] }, player.rotation);
+        } else if (std.mem.eql(u8, verb, "summon")) {
+            const kind = words.next() orelse return error.InvalidCommand;
+            const at = try position(words);
+            if (std.mem.eql(u8, kind, "minecraft:tnt")) {
+                _ = try self.deps.tnt.summon(.{ .world = world, .position = at });
+            } else if (std.mem.eql(u8, kind, "minecraft:cow")) {
+                // As /summon does: facing south, with the spawn a mob finalizes.
+                _ = try self.deps.mobs.spawn(.{ .species = self.deps.cow.species, .world = world, .position = at, .yaw = 0 });
+            } else if (std.mem.eql(u8, kind, "minecraft:item")) {
+                const nbt = words.rest();
+                const item = between(nbt, "id:\"", "\"") orelse return error.InvalidCommand;
+                const age = try std.fmt.parseInt(i16, between(nbt, "Age:", "s") orelse return error.InvalidCommand, 10);
+                const delay = try std.fmt.parseInt(u16, between(nbt, "PickupDelay:", "s") orelse return error.InvalidCommand, 10);
+                if (self.pending == self.spawns.len) try self.flushSpawns();
+                self.spawns[self.pending] = .{
+                    .world = world,
+                    .position = at,
+                    .stack = .{ .item = try vanilla.item_data.define(self.deps.inventories, @intCast(protocol_set.registry.itemId(item) orelse return error.UnknownItem), &.{}), .count = 1 },
+                    .metadata = .{ .age = age, .pickup_delay = delay },
+                };
+                self.pending += 1;
+            } else return error.UnknownEntity;
+        } else if (std.mem.eql(u8, verb, "fill") or std.mem.eql(u8, verb, "setblock")) {
+            const from = try block(words);
+            const to = if (std.mem.eql(u8, verb, "fill")) try block(words) else from;
+            const state = try stateOf(words.next() orelse return error.InvalidCommand);
+            var count: usize = 0;
+            var x = @min(from[0], to[0]);
+            while (x <= @max(from[0], to[0])) : (x += 1) {
+                var y = @min(from[1], to[1]);
+                while (y <= @max(from[1], to[1])) : (y += 1) {
+                    var z = @min(from[2], to[2]);
+                    while (z <= @max(from[2], to[2])) : (z += 1) {
+                        if (count == self.edits.len) return error.FillTooLarge;
+                        self.edits[count] = .{ .position = .{ .x = x, .y = y, .z = z }, .state = state };
+                        count += 1;
                     }
                 }
             }
+            try self.deps.blocks.set(world, self.edits[0..count], .{});
+        } else if (std.mem.eql(u8, verb, "forceload")) {
+            if (!std.mem.eql(u8, words.next() orelse return error.InvalidCommand, "add")) return error.InvalidCommand;
+            var corners: [4]i32 = undefined;
+            for (&corners) |*value| value.* = try std.fmt.parseInt(i32, words.next() orelse return error.InvalidCommand, 10);
+            var x = @divFloor(@min(corners[0], corners[2]), 16);
+            while (x <= @divFloor(@max(corners[0], corners[2]), 16)) : (x += 1) {
+                var z = @divFloor(@min(corners[1], corners[3]), 16);
+                while (z <= @divFloor(@max(corners[1], corners[3]), 16)) : (z += 1) try self.deps.domains.force(.{ .world = world, .x = x, .z = z });
+            }
+        } else if (std.mem.eql(u8, verb, "tick")) {
+            const sub = words.next() orelse return error.InvalidCommand;
+            if (std.mem.eql(u8, sub, "query")) {
+                try self.answerTickQuery();
+            } else if (std.mem.eql(u8, sub, "sprint")) {
+                self.deps.tick_rate.sprint(try std.fmt.parseInt(u64, words.next() orelse return error.InvalidCommand, 10));
+            } else return error.InvalidCommand;
+        } else if (std.mem.eql(u8, verb, "time")) {
+            var buffer: [64]u8 = undefined;
+            const answer = try std.fmt.bufPrint(&buffer, "The game time is {d} tick(s)\n", .{self.deps.time.game_time});
+            _ = linux.write(1, answer.ptr, answer.len);
+        } else if (!std.mem.eql(u8, verb, "gamerule")) {
+            // Its game rules are vanilla's defaults but for what the bench sets on the others,
+            // which it has none of: no mob spawns on its own, no respawn radius, no locator bar.
+            return error.UnknownCommand;
         }
+        return true;
     }
 
-    /// A fence post joined to the fence beside it, as vanilla shapes one placed among others.
-    fn fence(x: i32, z: i32) !u16 {
-        const Side = struct {
-            fn joins(at_x: i32, at_z: i32) []const u8 {
-                if (at_x < farm.block_min[0] or at_x > farm.block_max[0] or at_z < farm.block_min[1] or at_z > farm.block_max[1]) return "false";
-                return if (farm.cell(at_x, at_z) == .fence) "true" else "false";
+    /// Answers `tick query` as vanilla does, over the latest 100 ticks: their mean, and their
+    /// percentiles as vanilla picks them from the sorted times.
+    fn answerTickQuery(self: *Console) !void {
+        const count: usize = @intCast(@min(self.ticks_timed, tick_samples));
+        var sorted: [tick_samples]u64 = undefined;
+        @memcpy(sorted[0..count], self.tick_ns[0..count]);
+        std.mem.sort(u64, sorted[0..count], {}, std.sort.asc(u64));
+        var total: u64 = 0;
+        for (sorted[0..count]) |each| total += each;
+        const Ms = struct {
+            fn of(ns: u64) f64 {
+                return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
             }
         };
-        var buffer: [128]u8 = undefined;
-        return state(try std.fmt.bufPrint(&buffer, "minecraft:oak_fence[east={s},north={s},south={s},waterlogged=false,west={s}]", .{ Side.joins(x + 1, z), Side.joins(x, z - 1), Side.joins(x, z + 1), Side.joins(x - 1, z) }));
+        const at = struct {
+            fn percentile(values: []const u64, fraction: f64) u64 {
+                if (values.len == 0) return 0;
+                return values[@min(values.len - 1, @as(usize, @intFromFloat(@as(f64, @floatFromInt(values.len)) * fraction)))];
+            }
+        }.percentile;
+        var buffer: [256]u8 = undefined;
+        const answer = try std.fmt.bufPrint(&buffer, "Target tick rate: 20.0 per second.\nAverage time per tick: {d:.1}ms (Target: 50.0ms)\nPercentiles: P50: {d:.1}ms P95: {d:.1}ms P99: {d:.1}ms. Sample: {d}\n", .{
+            if (count == 0) 0 else Ms.of(total / count), Ms.of(at(sorted[0..count], 0.5)), Ms.of(at(sorted[0..count], 0.95)), Ms.of(at(sorted[0..count], 0.99)), count,
+        });
+        _ = linux.write(1, answer.ptr, answer.len);
     }
 
-    fn state(name: []const u8) !u16 {
-        return @intCast(protocol_set.registry.blockStateId(name) orelse return error.UnknownBlockState);
-    }
-};
-
-/// Moves players where the bench asks, as /tp does on the servers with a console: each line of
-/// the teleports file in the server's directory, a name and where, once its player is in its
-/// world, read a few times a second.
-const Teleports = struct {
-    pub const id = "mc_server_bench:teleports";
-    pub const Configuration = struct {};
-    pub const Dependencies = struct { players: *Players };
-
-    deps: Dependencies,
-    ticks: u64 = 0,
-    /// Lines already carried out.
-    done: usize = 0,
-    buffer: [256 * 1024]u8 = undefined,
-
-    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Teleports {
-        const self = try allocator.create(Teleports);
-        self.* = .{ .deps = deps };
-        return self;
+    fn flushSpawns(self: *Console) !void {
+        if (self.pending == 0) return;
+        try self.deps.dropped.createMany(self.spawns[0..self.pending], self.spawned[0..self.pending]);
+        self.pending = 0;
     }
 
-    pub fn tick(self: *Teleports, io: std.Io) !void {
-        self.ticks += 1;
-        if (self.ticks % 5 != 0) return;
-        const text = std.Io.Dir.cwd().readFile(io, config.teleports_file, &self.buffer) catch return;
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var index: usize = 0;
-        while (lines.next()) |line| : (index += 1) {
-            // Only whole lines, which end before the text does.
-            if (lines.peek() == null) break;
-            if (index < self.done) continue;
-            var fields = std.mem.tokenizeScalar(u8, line, ' ');
-            const name = fields.next() orelse return error.InvalidTeleport;
-            var at: [3]f64 = undefined;
-            for (&at) |*axis| axis.* = try std.fmt.parseFloat(f64, fields.next() orelse return error.InvalidTeleport);
-            const player = self.find(name) orelse return;
-            if (!player.inWorld()) return;
-            try self.deps.players.teleport(player, player.world, .{ .x = at[0], .y = at[1], .z = at[2] }, player.rotation);
-            self.done = index + 1;
-        }
-    }
-
-    fn find(self: *Teleports, name: []const u8) ?*@TypeOf(self.deps.players.records[0]) {
+    fn find(self: *Console, name: []const u8) ?*@TypeOf(self.deps.players.records[0]) {
         for (self.deps.players.activeSlots()) |slot| {
             const player = &self.deps.players.records[slot];
             if (std.mem.eql(u8, player.name[0..player.name_len], name)) return player;
         }
         return null;
     }
-};
 
-/// Summons the item scenarios' items, the same the bench summons on servers with a console: lying
-/// on the ground around the first player, or in the loop beside them, which it builds as the
-/// loop's first items come, as the fills do. As many as the items file in the server's directory
-/// says, read once a second, around where the player stood when the first of them came.
-const Items = struct {
-    pub const id = "mc_server_bench:items";
-    pub const Configuration = struct {};
-    pub const Dependencies = struct { dropped: *vanilla.ItemEntities, inventories: @FieldType(vanilla.ItemEntities.Dependencies, "inventories"), chunks: *Chunks, players: *Players };
-
-    deps: Dependencies,
-    ticks: u64 = 0,
-    spawned: usize = 0,
-    centre: ?[3]f64 = null,
-    world: u32 = 0,
-    built: bool = false,
-
-    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Items {
-        const self = try allocator.create(Items);
-        self.* = .{ .deps = deps };
-        return self;
+    fn position(words: *std.mem.TokenIterator(u8, .scalar)) ![3]f64 {
+        var at: [3]f64 = undefined;
+        for (&at) |*axis| axis.* = try std.fmt.parseFloat(f64, words.next() orelse return error.InvalidCommand);
+        return at;
     }
 
-    pub fn tick(self: *Items, io: std.Io) !void {
-        self.ticks += 1;
-        if (self.ticks % 20 != 0) return;
-        var buffer: [32]u8 = undefined;
-        const text = std.Io.Dir.cwd().readFile(io, config.items_file, &buffer) catch return;
-        var fields = std.mem.tokenizeAny(u8, text, " \n");
-        const loop = std.mem.eql(u8, fields.next() orelse return, "loop");
-        const wanted = std.fmt.parseInt(usize, fields.next() orelse return, 10) catch return;
-        if (wanted <= self.spawned) return;
-        if (self.centre == null) {
-            const slots = self.deps.players.activeSlots();
-            if (slots.len == 0) return;
-            const player = &self.deps.players.records[slots[0]];
-            self.centre = .{ player.position.x, player.position.y, player.position.z };
-            self.world = player.world;
-        }
-        const base = items.loopBase(self.centre.?);
-        if (loop and !self.built) {
-            try self.build(base);
-            self.built = true;
-        }
-        var requests: [128]vanilla.ItemEntities.Spawn = undefined;
-        var output: [128]u64 = undefined;
-        while (self.spawned < wanted) {
-            const count = @min(requests.len, wanted - self.spawned);
-            for (requests[0..count], self.spawned..) |*request, index| request.* = if (loop) .{
-                .world = self.world,
-                .position = items.loopPosition(index, base),
-                .stack = .{ .item = try self.define(items.loop_kind), .count = 1 },
-                .metadata = .{ .age = items.loop_age, .pickup_delay = items.loop_pickup_delay },
-            } else .{
-                .world = self.world,
-                .position = items.groundPosition(index, self.centre.?),
-                .stack = .{ .item = try self.define(items.groundKind(index)), .count = 1 },
-                .metadata = .{ .age = items.ground_age, .pickup_delay = 0 },
-            };
-            try self.deps.dropped.createMany(requests[0..count], output[0..count]);
-            self.spawned += count;
-        }
+    fn block(words: *std.mem.TokenIterator(u8, .scalar)) ![3]i32 {
+        var at: [3]i32 = undefined;
+        for (&at) |*axis| axis.* = try std.fmt.parseInt(i32, words.next() orelse return error.InvalidCommand, 10);
+        return at;
     }
 
-    fn define(self: *Items, name: []const u8) !@FieldType(@FieldType(vanilla.ItemEntities.Spawn, "stack"), "item") {
-        return vanilla.item_data.define(self.deps.inventories, @intCast(protocol_set.registry.itemId(name) orelse return error.UnknownItem), &.{});
+    fn between(text: []const u8, open: []const u8, close: []const u8) ?[]const u8 {
+        const start = (std.mem.indexOf(u8, text, open) orelse return null) + open.len;
+        const end = std.mem.indexOfPos(u8, text, start, close) orelse return null;
+        return text[start..end];
     }
 
-    /// The loop's blocks, in the order the fills place them.
-    fn build(self: *Items, base: [3]i32) !void {
-        for (items.loop_fills) |fill| {
-            const block: u16 = @intCast(protocol_set.registry.blockStateId(fill.state orelse fill.block) orelse return error.UnknownBlockState);
-            var x = fill.from[0];
-            while (x <= fill.to[0]) : (x += 1) {
-                var y = fill.from[1];
-                while (y <= fill.to[1]) : (y += 1) {
-                    var z = fill.from[2];
-                    while (z <= fill.to[2]) : (z += 1) try self.deps.chunks.setBlock(self.world, .{ .x = base[0] + x, .y = base[1] + y, .z = base[2] + z }, block);
-                }
-            }
+    /// A block as a command names it: a full state, or a block, which is its default state.
+    fn stateOf(name: []const u8) !u16 {
+        const registry = protocol_set.registry;
+        if (registry.blockStateId(name)) |state| return @intCast(state);
+        for (registry.block_state_names, 0..) |each, state| {
+            if (each.len > name.len and std.mem.startsWith(u8, each, name) and each[name.len] == '[')
+                return @intCast(registry.blocks[registry.block_state_to_block[state]].default_state);
         }
-    }
-};
-
-/// Spawns the cows scenario's herd, the same cows the bench summons on servers with a console: as
-/// many as the cows file in the server's directory says, read once a second, around the first
-/// player where it stood when the first of them came.
-const Cows = struct {
-    pub const id = "mc_server_bench:cows";
-    pub const Configuration = struct {};
-    pub const Dependencies = struct { mobs: *vanilla.Mobs, cow: *vanilla.Cow, players: *Players };
-
-    deps: Dependencies,
-    ticks: u64 = 0,
-    spawned: usize = 0,
-    centre: ?[3]f64 = null,
-    world: u32 = 0,
-
-    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Cows {
-        const self = try allocator.create(Cows);
-        self.* = .{ .deps = deps };
-        return self;
-    }
-
-    pub fn tick(self: *Cows, io: std.Io) !void {
-        self.ticks += 1;
-        if (self.ticks % 20 != 0) return;
-        var buffer: [32]u8 = undefined;
-        const text = std.Io.Dir.cwd().readFile(io, config.cows_file, &buffer) catch return;
-        const wanted = std.fmt.parseInt(usize, std.mem.trim(u8, text, " \n"), 10) catch return;
-        if (wanted <= self.spawned) return;
-        if (self.centre == null) {
-            const slots = self.deps.players.activeSlots();
-            if (slots.len == 0) return;
-            const player = &self.deps.players.records[slots[0]];
-            self.centre = .{ player.position.x, player.position.y, player.position.z };
-            self.world = player.world;
-        }
-        // As /summon does: facing south, with the spawn a mob finalizes.
-        for (self.spawned..wanted) |index| _ = try self.deps.mobs.spawn(.{ .species = self.deps.cow.species, .world = self.world, .position = config.cowPosition(index, self.centre.?), .yaw = 0 });
-        self.spawned = wanted;
+        return error.UnknownBlockState;
     }
 };

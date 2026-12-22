@@ -34,28 +34,12 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         \\machine's memory, and the others may use all of it.
         \\
     , .{ runs.items.len, scenario.view_distance, config.simulation_distance });
-    // Results from before the setting existed were encrypted.
-    var plain: usize = 0;
-    for (runs.items) |run| {
-        if (run.get("encrypted")) |value| plain += @intFromBool(value == .bool and !value.bool);
-    }
-    if (plain == 0) {
-        try writer.writeAll(
-            \\Every session is encrypted, as on a server open to the internet, but no server asks Mojang
-            \\who players are: the servers built on vanilla, which encrypt only in online mode, ask the
-            \\bench instead, one local request a join.
-            \\
-        );
-    } else if (plain == runs.items.len) {
-        try writer.writeAll(
-            \\No session is encrypted, which leaves out what a server open to the internet spends on its
-            \\cipher, to measure the rest of it.
-            \\
-        );
-    } else try writer.print(
-        \\{d} of the runs encrypt their sessions and {d} do not, so compare runs of the same kind.
+    try writer.writeAll(
+        \\Every server runs in offline mode, with no session encrypted and no one asked who players
+        \\are: Soulshale's release build asks Mojang at an address no setting changes, so it can run
+        \\no other way without Mojang, and every server runs the one way all of them can.
         \\
-    , .{ runs.items.len - plain, plain });
+    );
     try writer.writeAll(
         \\Each scenario names the machine its runs measured on and charts how its measures grow with
         \\players, or cows in the cows scenario, followed by a table for every count.
@@ -84,8 +68,22 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         \\  view received until its burst ended, in place of the three above, and **KB/chunk** is
         \\  those players' alone.
         \\- **CPU ms/tick** is the CPU time of every server thread, measured from outside the server.
-        \\- **mspt** is the server's own tick time, n/a where the server does not report it. Folia's
-        \\  is its busiest region's, over the last 15 seconds of each report, with no p99.
+        \\- **mspt** is the server's own tick time, the wall time from a tick's start to its end, from
+        \\  the `tick query` every server is asked on its console every five seconds, each answer over
+        \\  the last 100 ticks: the mean of the answers, and the highest of their p99s. Folia has no
+        \\  tick command, so its is the busiest region's mean from `tps`, over the last 15 seconds,
+        \\  with no p99. n/a is a server that answered neither.
+        \\- **Tick thread CPU ms** is the CPU time per tick of the one thread a server ticks on, read
+        \\  from outside the server as **CPU ms/tick** is, a crosscheck of mspt: vanilla's, Paper's and
+        \\  Fabric's `Server thread`, Lightning Rod's main thread, Pumpkin's `Simulation` and
+        \\  Soulshale's `World minecraft`. Folia ticks regions on threads of their own and SteelMC
+        \\  splits its tick between two threads, so theirs is n/a.
+        \\- **Action p99 ms** is how long a block each player places a little above its head about
+        \\  once a second takes to be shown to it, as the server shows every player in view: a change
+        \\  to the world, so a tick and what the server still has to send, the delay players feel.
+        \\- **Peak RAM MB** is the most memory the server held of its own, RssAnon and RssShmem, of
+        \\  any sample once a second: mapped files, its binary, a JVM's jars and its world's page
+        \\  cache, are left out, the same for every server.
         \\- **Disk MB** is what the server wrote in the measured window, and **World MB** its world
         \\  on disk afterwards, caches included.
         \\
@@ -168,7 +166,6 @@ fn chartSection(allocator: std.mem.Allocator, io: std.Io, writer: *std.Io.Writer
             for (counts, values) |players, *value| {
                 value.* = null;
                 const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
-                if (measure.reported and std.mem.eql(u8, text(run, &.{ "window", "mspt", "source" }), "none")) continue;
                 const measured = number(run, measure.path) * measure.factor;
                 // A log scale has no place for zero.
                 if (measured <= 0) continue;
@@ -177,7 +174,7 @@ fn chartSection(allocator: std.mem.Allocator, io: std.Io, writer: *std.Io.Writer
             }
             if (any) try series.append(allocator, .{ .server = server, .values = values });
         }
-        // A measure no server has here, as tick times where none reports its own, takes no panel.
+        // A measure no server has here takes no panel.
         if (series.items.len == 0) continue;
         var panel: charts.Panel = .{ .measure = measure, .series = series.items };
         if (std.mem.eql(u8, measure.path[0], "peak_rss_mb") and machine_mb > 0) {
@@ -197,7 +194,7 @@ fn chartSection(allocator: std.mem.Allocator, io: std.Io, writer: *std.Io.Writer
     try std.Io.Dir.cwd().createDirPath(io, folder);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ folder, name }), .data = image });
     try writer.print("![{s}: CPU time, tick time, traffic, memory and action latency by number of {s}, with the bench's limits]({s})\n\n", .{ title, kind.counted(), try chartLink(allocator, charts_url, name) });
-    try writer.writeAll("A gap in a line is a player count without a result, and a server with no tick times of its own has no mspt line.\n\n");
+    try writer.writeAll("A gap in a line is a player count without a result, and a server with no tick reports has no mspt line.\n\n");
 }
 
 /// Where the report links a chart: under the URL the charts were published to, as CI publishes
@@ -424,25 +421,24 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
     // A join burst's traffic is what each join received, its own bursts' alone: the bots' totals
     // take in every earlier step's, all other bots, and a rate says how long the bursts took.
     if (bursting) try writer.writeAll(
-        \\| Server | MB/join | KB/chunk | Chunks/join | CPU ms/tick | mspt mean | mspt p99 | TPS | Action p99 ms | Peak RAM MB | Disk MB | World MB | Problems |
-        \\|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        \\| Server | MB/join | KB/chunk | Chunks/join | CPU ms/tick | TPS | mspt mean | mspt p99 | Tick thread CPU ms | Action p99 ms | Peak RAM MB | Disk MB | World MB | Problems |
+        \\|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
         \\
     ) else try writer.writeAll(
-        \\| Server | Total KB | KB/s | KB/chunk | Chunks | CPU ms/tick | mspt mean | mspt p99 | TPS | Action p99 ms | Peak RAM MB | Disk MB | World MB | Problems |
-        \\|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        \\| Server | Total KB | KB/s | KB/chunk | Chunks | CPU ms/tick | TPS | mspt mean | mspt p99 | Tick thread CPU ms | Action p99 ms | Peak RAM MB | Disk MB | World MB | Problems |
+        \\|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
         \\
     );
     var problems: usize = 0;
     for (std.enums.values(server_module.Kind)) |server| for (repeated) |repeat| {
         const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
-        const reported = !std.mem.eql(u8, text(run, &.{ "window", "mspt", "source" }), "none");
         const count = if (run.get("problems")) |value| value.array.items.len else 0;
         problems += count;
         // Per player, over the run until this step was measured.
         const present = @max(1, number(run, &.{"players"}));
         const chunks = number(run, &.{ "bots", "chunks" });
         if (bursting) {
-            try writer.print("| {s} | ", .{try rowName(allocator, server, repeat, repeated.len > 1)});
+            try writer.print("| {s} | ", .{try rowName(allocator, server, terrain, repeat, repeated.len > 1)});
             // None of a burst whose players all failed, or of results from before it was recorded.
             if (number(run, &.{ "burst", "received", "players" }) == 0) try writer.writeAll("n/a | n/a | n/a | ") else try writer.print("{d:.2} | {d:.2} | {d:.0} | ", .{
                 number(run, &.{ "burst", "received", "mb_per_player" }),
@@ -451,20 +447,23 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
             });
             try writer.print("{d:.2} | ", .{number(run, &.{ "window", "cpu_ms_per_tick" })});
         } else try writer.print("| {s} | {d:.0} | {d:.2} | {d:.2} | {d:.0} | {d:.2} | ", .{
-            try rowName(allocator, server, repeat, repeated.len > 1),
+            try rowName(allocator, server, terrain, repeat, repeated.len > 1),
             number(run, &.{"total_received_mb"}) * 1024 / present,
             number(run, &.{ "window", "received_kb_per_s_per_player" }),
             if (chunks == 0) 0 else number(run, &.{ "bots", "chunk_bytes" }) / 1024 / chunks,
             chunks / present,
             number(run, &.{ "window", "cpu_ms_per_tick" }),
         });
-        // Folia's region reports give a mean alone.
-        if (std.mem.eql(u8, text(run, &.{ "window", "mspt", "source" }), "region report")) {
-            try writer.print("{d:.2} | n/a | ", .{number(run, &.{ "window", "mspt", "mean_ms" })});
-        } else if (reported) {
-            try writer.print("{d:.2} | {d:.2} | ", .{ number(run, &.{ "window", "mspt", "mean_ms" }), number(run, &.{ "window", "mspt", "p99_ms" }) });
-        } else try writer.writeAll("n/a | n/a | ");
         try writer.print("{d:.1} | ", .{number(run, &.{ "window", "tps" })});
+        const source = text(run, &.{ "window", "mspt", "source" });
+        if (std.mem.eql(u8, source, "tick query")) {
+            try writer.print("{d:.2} | {d:.2} | ", .{ number(run, &.{ "window", "mspt", "mean_ms" }), number(run, &.{ "window", "mspt", "p99_ms" }) });
+        } else if (std.mem.eql(u8, source, "region report")) {
+            // Folia's region reports give a mean alone.
+            try writer.print("{d:.2} | n/a | ", .{number(run, &.{ "window", "mspt", "mean_ms" })});
+        } else try writer.writeAll("n/a | n/a | ");
+        // A server with no one thread its ticks run on has no crosscheck.
+        if (lookup(run, &.{ "window", "tick_thread_cpu_ms_per_tick" }) == null or lookup(run, &.{ "window", "tick_thread_cpu_ms_per_tick" }).? == .null) try writer.writeAll("n/a | ") else try writer.print("{d:.2} | ", .{number(run, &.{ "window", "tick_thread_cpu_ms_per_tick" })});
         if (number(run, &.{ "window", "actions" }) > 0) try writer.print("{d:.1} | ", .{number(run, &.{ "window", "action_p99_ms" })}) else try writer.writeAll("n/a | ");
         try writer.print("{d:.0} | {d:.1} | {d:.1} | {d} |\n", .{
             number(run, &.{"peak_rss_mb"}),
@@ -485,7 +484,7 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
         for (std.enums.values(server_module.Kind)) |server| for (repeated) |repeat| {
             const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
             try writer.print("| {s} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d:.2} |\n", .{
-                try rowName(allocator, server, repeat, repeated.len > 1),
+                try rowName(allocator, server, terrain, repeat, repeated.len > 1),
                 number(run, &.{ "burst", "first_chunk", "p50_s" }),
                 number(run, &.{ "burst", "first_chunk", "p95_s" }),
                 number(run, &.{ "burst", "first_chunk", "p100_s" }),
@@ -503,7 +502,7 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
         const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
         const list = run.get("problems") orelse continue;
         if (list.array.items.len == 0) continue;
-        try writer.print("<details><summary>{s}: {d} {s}</summary>\n\n", .{ try rowName(allocator, server, repeat, repeated.len > 1), list.array.items.len, if (list.array.items.len == 1) "problem" else "problems" });
+        try writer.print("<details><summary>{s}: {d} {s}</summary>\n\n", .{ try rowName(allocator, server, terrain, repeat, repeated.len > 1), list.array.items.len, if (list.array.items.len == 1) "problem" else "problems" });
         for (list.array.items) |problem| try writer.print("- {s}\n", .{problem.string});
         try writer.writeAll("\n</details>\n\n");
     };
@@ -542,8 +541,13 @@ fn repeats(allocator: std.mem.Allocator, runs: []const Object, terrain: server_m
 }
 
 /// A server's name in a table, with its repetition where there are more than one.
-fn rowName(allocator: std.mem.Allocator, server: server_module.Kind, repeat: u32, repeated: bool) ![]const u8 {
-    return if (repeated) std.fmt.allocPrint(allocator, "{s} #{d}", .{ @tagName(server), repeat }) else @tagName(server);
+/// A server's row, marked "own terrain" where SteelMC ran on the world it generated itself rather
+/// than vanilla's: on real terrain its results compare with the others' only loosely, while flat
+/// and wide flat worlds are the same everywhere.
+fn rowName(allocator: std.mem.Allocator, server: server_module.Kind, terrain: server_module.Terrain, repeat: u32, repeated: bool) ![]const u8 {
+    const own = server == .steel and (terrain == .real or terrain == .tiled);
+    const name = if (own) "steel (own terrain)" else @tagName(server);
+    return if (repeated) std.fmt.allocPrint(allocator, "{s} #{d}", .{ name, repeat }) else name;
 }
 
 fn lookup(object: Object, path: []const []const u8) ?std.json.Value {

@@ -1,10 +1,14 @@
 const std = @import("std");
+const protocols_build = @import("protocols");
+/// The Minecraft release every server in the bench runs.
+const release = @import("src/config.zig").minecraft;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // Bots and the harness are measured alongside the servers, so they are built to cost little.
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
-    const protocols = b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("protocols");
+    // Every server in the bench speaks one release, and the bots and Lightning Rod speak it alone.
+    const protocols = protocols_build.select(b, target, optimize, release);
     b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols);
     const module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize });
     module.addImport("protocols", protocols);
@@ -20,13 +24,6 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = module });
     b.step("test", "Test the harness").dependOn(&b.addRunArtifact(tests).step);
-
-    // The key Lightning Rod encrypts sessions with: the one its own tests use, as a bench needs
-    // no secret one.
-    const minecraft_java = b.dependency("minecraft_java", .{ .target = target, .optimize = optimize });
-    const key_files = b.addWriteFiles();
-    _ = key_files.addCopyFile(minecraft_java.path("tests/fixtures/rsa-key.der"), "rsa-key.der");
-    const key = b.createModule(.{ .root_source_file = key_files.add("key.zig", "pub const der = @embedFile(\"rsa-key.der\");\n") });
 
     // The Lightning Rod server the bench runs, built from its packages as any server outside its
     // repository would be. Its own step, so the harness builds without it.
@@ -45,8 +42,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "connection", .module = b.dependency("connection", .{ .target = target, .optimize = optimize }).module("connection") },
             .{ .name = "players", .module = b.dependency("players", .{ .target = target, .optimize = optimize }).module("players") },
             .{ .name = "terrain", .module = b.dependency("terrain", .{ .target = target, .optimize = optimize }).module("terrain") },
-            .{ .name = "minecraft_java", .module = minecraft_java.module("minecraft_java") },
-            .{ .name = "encryption_key", .module = key },
         },
     }) });
     b.step("lightning-rod", "Build the Lightning Rod server the bench runs").dependOn(&b.addInstallArtifact(server, .{}).step);

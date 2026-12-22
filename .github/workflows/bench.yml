@@ -224,6 +224,38 @@ jobs:
         with:
           key: ${{ steps.key.outputs.key }}
 
+  # Soulshale's release archive, with the vanilla data it reads unpacked from the vanilla jar, both
+  # once per release setup.sh pins.
+  build-soulshale:
+    runs-on: ubuntu-26.04
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: key
+        run: echo "key=soulshale-$(awk '/^if wants soulshale; then/,/^fi$/' setup.sh | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            servers/soulshale/soulshale-0.1.0-beta.25-mc26.3-linux-x86_64
+            servers/soulshale/vanilla
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: ./setup.sh soulshale
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            servers/soulshale/soulshale-0.1.0-beta.25-mc26.3-linux-x86_64
+            servers/soulshale/vanilla
+          key: ${{ steps.key.outputs.key }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/prune
+        with:
+          key: ${{ steps.key.outputs.key }}
+
   # Vanilla, Paper, Folia and Fabric with its mods, kept for as long as their parts of setup.sh,
   # from vanilla's jar to the end, stay the same.
   build-java:
@@ -233,7 +265,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: key
-        run: echo "key=java-$( (awk '/^# Vanilla 26.2/,/^fi$/' setup.sh; sed -n '/^# Downloads a list of/,$p' setup.sh) | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
+        run: echo "key=java-$( (awk '/^# Vanilla /,/^fi$/' setup.sh; sed -n '/^# Downloads a list of/,$p' setup.sh) | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache/restore@v5
         with:
@@ -415,7 +447,7 @@ jobs:
   # Every scenario on each of its terrains on a machine of its own, every server in turn.
 
   idle-real:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-real, import-real, steel-real]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -430,7 +462,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   idle-flat:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -445,7 +477,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   wander-real:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-real, import-real, steel-real]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -460,7 +492,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   wander-flat:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -475,7 +507,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   spread-tiled:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-tiled, steel-tiled]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-tiled, steel-tiled]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -490,7 +522,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   spread-wide:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-wide, import-wide, steel-wide]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-wide, import-wide, steel-wide]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -505,7 +537,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   explore:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -520,7 +552,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   build:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -535,7 +567,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   cows:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -550,7 +582,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   items:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -565,7 +597,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   item-loop:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -580,7 +612,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   join-burst:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-real, import-real, steel-real]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -595,7 +627,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   warp:
-    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-java, terrain-flat, import-flat, steel-flat]
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
     permissions:
@@ -609,10 +641,40 @@ jobs:
           terrain: flat
           needs: ${{ toJSON(needs) }}
 
+  tnt-water:
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
+    runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/scenario
+        with:
+          scenario: tnt-water
+          terrain: flat
+          needs: ${{ toJSON(needs) }}
+
+  tnt-chain:
+    needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
+    runs-on: ubuntu-26.04
+    # To publish the charts of its own report.
+    permissions:
+      contents: write
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/scenario
+        with:
+          scenario: tnt-chain
+          terrain: flat
+          needs: ${{ toJSON(needs) }}
+
   # Every scenario's results in one report, also when one of them failed. Its charts go to the
   # charts branch, a folder per run, which serves them as images the run's summary can show.
   report:
-    needs: [harness, idle-real, idle-flat, wander-real, wander-flat, spread-tiled, spread-wide, explore, build, cows, warp, items, item-loop, join-burst]
+    needs: [harness, idle-real, idle-flat, wander-real, wander-flat, spread-tiled, spread-wide, explore, build, cows, warp, items, item-loop, join-burst, tnt-water, tnt-chain]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     permissions:

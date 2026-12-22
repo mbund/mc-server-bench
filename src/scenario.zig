@@ -7,6 +7,7 @@ const bot_module = @import("bot.zig");
 
 const config = @import("config.zig");
 const tile = @import("tile.zig");
+const items = @import("items.zig");
 
 /// The view distance bots ask for and servers are configured with.
 pub const view_distance = config.view_distance;
@@ -51,12 +52,19 @@ pub const Kind = enum {
     /// Three times a step, the last players leave and as many as the step counts join at once,
     /// with no gap between them, and stand where they spawned; the step measures the bursts.
     @"join-burst",
+    /// One player stands at spawn beside a box of water that TNT is summoned in each second, more
+    /// each step, exploding in it as in a cannon.
+    @"tnt-water",
+    /// One player stands at spawn beside a box holding a cube of TNT blocks, refilled and lit every
+    /// ten seconds, larger each step.
+    @"tnt-chain",
 
     /// What a run's count counts.
     pub fn counted(kind: Kind) []const u8 {
         return switch (kind) {
             .cows => "cows",
             .items, .@"item-loop" => "items",
+            .@"tnt-water", .@"tnt-chain" => "tnt",
             else => "players",
         };
     }
@@ -64,7 +72,16 @@ pub const Kind = enum {
     /// Whether the run counts things the server summons around its one player, rather than
     /// players.
     pub fn summons(kind: Kind) bool {
-        return kind == .cows or kind == .items or kind == .@"item-loop";
+        return kind == .cows or kind == .items or kind == .@"item-loop" or kind.tntLoad() != null;
+    }
+
+    /// The TNT a TNT scenario explodes, or null for the others.
+    pub fn tntLoad(kind: Kind) ?@import("tnt.zig").Load {
+        return switch (kind) {
+            .@"tnt-water" => .water,
+            .@"tnt-chain" => .chain,
+            else => null,
+        };
     }
 
     /// The most a scenario has room for on a terrain, where a ramp that keeps up ends. Players near
@@ -77,6 +94,8 @@ pub const Kind = enum {
             .items => @import("items.zig").ground_maximum,
             .@"item-loop" => 131072,
             .warp => 0,
+            .@"tnt-water" => @import("tnt.zig").room(.water),
+            .@"tnt-chain" => @import("tnt.zig").room(.chain),
             .idle, .wander, .explore, .build, .@"join-burst" => 2048,
         };
     }
@@ -108,7 +127,9 @@ pub const Kind = enum {
             .warp => "122,880 ticks back to back with no one online, like `/tick sprint`, over a sugar cane farm with 128 cows. A player then joins to check every cane grew.",
             .items => "One player stands at spawn while items are summoned lying on the ground around them, a third of a block apart in nine kinds, none within a block of another of its kind, more each step, all within 32 blocks of them, as far as Paper sends items. Past 34,888 they lie between those already there, in kinds of their own.",
             .@"join-burst" => "Three times a step, the last players leave and as many players as the step counts join all at once, with no gap between them, then stand where they spawned. It times how long the last of them takes to be spawned, to get its first chunk and to hold its full view, the median of the three bursts, and measures the server while they join.",
-            .@"item-loop" => "One player stands at spawn beside a loop of water a block wide round a square of 10 by 10, all at one height over blue ice, in glass, that carries the items summoned in it round and round: four stretches of flowing water, each from a sign the items slide through on the ice, more items each step.",
+            .@"tnt-water" => "One player stands at spawn beside a box of obsidian full of water, 16 by 4 by 16 inside, that TNT is summoned in each second, as many each second as the step counts, a block apart over its floor and in layers above. Each waits the 80 ticks a summoned TNT does, so four seconds of it is primed at once, and explodes in the water, breaking nothing and pushing every TNT near it, as in a cannon.",
+            .@"tnt-chain" => "One player stands at spawn beside a box of obsidian holding a cube of as many TNT blocks as the step counts, with two blocks of air around it. Every ten seconds the cube is filled again and a TNT summoned in its middle, whose explosion 80 ticks later breaks and lights the blocks around it, and those the ones around them, until the cube is gone.",
+            .@"item-loop" => "One player stands in a loop of water a block wide round a square of 10 by 10, all at one height over blue ice, in glass, that carries the items summoned in it round and round: four stretches of flowing water, each from a sign the items slide through on the ice, more items each step. The player stands in the channel, its head through an opening in the glass, and drops eight saddles into the water that it picks up as they come round, dropping each again. How fast they came round is how fast the items flow, measured on every server by the pickups each must tell the player of.",
         };
     }
 };
@@ -172,7 +193,8 @@ pub fn startSpot(configuration: bot_module.Configuration, bot: *const Bot, count
         .spread => spreadSpot(bot, configuration.terrain),
         .explore => .{ bot.home()[0], cruise_altitude, bot.home()[2] },
         .build => buildTarget(bot, count),
-        .cows, .warp, .items, .@"item-loop", .@"join-burst" => null,
+        .@"item-loop" => station(bot),
+        .cows, .warp, .items, .@"join-burst", .@"tnt-water", .@"tnt-chain" => null,
     };
 }
 
@@ -188,13 +210,15 @@ fn arrive(bot: *Bot, target: [3]f64, flying: bool) !bool {
 }
 
 pub fn step(configuration: bot_module.Configuration, bot: *Bot, count: usize) !void {
+    try bot.confirm(false);
     switch (configuration.kind) {
         .idle => try idle(bot),
-        .cows, .warp, .items, .@"item-loop", .@"join-burst" => try still(bot),
+        .cows, .warp, .items, .@"join-burst", .@"tnt-water", .@"tnt-chain" => try still(bot),
         .wander => try wander(bot),
         .spread => try spread(bot, configuration.terrain),
         .explore => try explore(bot),
         .build => try build(bot, count),
+        .@"item-loop" => try loop(bot),
     }
     try bot.endTick();
 }
@@ -202,6 +226,23 @@ pub fn step(configuration: bot_module.Configuration, bot: *Bot, count: usize) !v
 /// A vanilla client that does not move still reports its position once a second.
 fn still(bot: *Bot) !void {
     if ((bot.ticks + bot.index) % 20 == 0) try bot.move(false);
+}
+
+/// The bot's place at the item loop's station, from where it spawned, as the loop's.
+fn station(bot: *const Bot) [3]f64 {
+    return items.stationPosition(items.loopBase(bot.origin));
+}
+
+/// The item loop's player: at the station, looking down into the water, it drops the tracers
+/// and picks them up again as they come round.
+fn loop(bot: *Bot) !void {
+    if (!try arrive(bot, station(bot), true)) return;
+    if (bot.pitch != 90) {
+        bot.pitch = 90;
+        try bot.face();
+    }
+    try bot.tendTracers();
+    try still(bot);
 }
 
 /// The bot's own spot above spawn, where idle bots hover.

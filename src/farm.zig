@@ -1,8 +1,7 @@
 //! The warp scenario's farm: 32 chunks of sugar cane around spawn on the flat world, rows of cane
 //! one block tall on sand, each beside a row of water, with cows among them inside a fence around
-//! the farm. Every server builds the same farm, the servers with a console from the commands here
-//! and Lightning Rod from the same layout in a plugin, and the bot that checks it after the warp
-//! reads the farm against this layout.
+//! the farm. Every server builds the same farm from the fills here, through its console, and the
+//! bot that checks it after the warp reads the farm against this layout.
 
 const std = @import("std");
 
@@ -81,21 +80,23 @@ pub fn atSummonSpot(at: [3]f64) bool {
 /// the chance any of the farm's cane falls short is below one in a million.
 pub const warp_ticks = 122_880;
 
-/// Every command a server with a console builds the farm from, in order: the ground, then water,
-/// then cane, which needs water beside it, then the fence. Each fills at most one row, well within
-/// what one fill may change.
-pub fn commands(allocator: std.mem.Allocator) ![]const []const u8 {
-    var list: std.ArrayList([]const u8) = .empty;
+pub const Fill = @import("config.zig").Fill;
+
+/// Every fill the farm is built from, in order: the ground, then water, then cane, which needs
+/// water beside it, then the fence. Each fills at most one row, well within what one fill may
+/// change.
+pub fn fills(allocator: std.mem.Allocator) ![]const Fill {
+    var list: std.ArrayList(Fill) = .empty;
     const x0 = block_min[0] + 1;
     const x1 = block_max[0] - 1;
-    try list.append(allocator, try std.fmt.allocPrint(allocator, "fill {d} {d} {d} {d} {d} {d} minecraft:sand", .{ x0, ground_y, block_min[1] + 1, x1, ground_y, block_max[1] - 1 }));
+    try list.append(allocator, .{ .from = .{ x0, ground_y, block_min[1] + 1 }, .to = .{ x1, ground_y, block_max[1] - 1 }, .block = "minecraft:sand" });
     var z = block_min[1] + 1;
     while (z < block_max[1]) : (z += 1) {
-        if (cell(x0, z) == .water) try list.append(allocator, try std.fmt.allocPrint(allocator, "fill {d} {d} {d} {d} {d} {d} minecraft:water", .{ x0, ground_y, z, x1, ground_y, z }));
+        if (cell(x0, z) == .water) try list.append(allocator, .{ .from = .{ x0, ground_y, z }, .to = .{ x1, ground_y, z }, .block = "minecraft:water" });
     }
     z = block_min[1] + 1;
     while (z < block_max[1]) : (z += 1) {
-        if (cell(x0, z) == .cane) try list.append(allocator, try std.fmt.allocPrint(allocator, "fill {d} {d} {d} {d} {d} {d} minecraft:sugar_cane", .{ x0, cane_y, z, x1, cane_y, z }));
+        if (cell(x0, z) == .cane) try list.append(allocator, .{ .from = .{ x0, cane_y, z }, .to = .{ x1, cane_y, z }, .block = "minecraft:sugar_cane" });
     }
     // The fence's four sides, as not every server fills an outline.
     for ([_][4]i32{
@@ -104,7 +105,7 @@ pub fn commands(allocator: std.mem.Allocator) ![]const []const u8 {
         .{ block_min[0], block_min[1] + 1, block_min[0], block_max[1] - 1 },
         .{ block_max[0], block_min[1] + 1, block_max[0], block_max[1] - 1 },
     }) |side| {
-        try list.append(allocator, try std.fmt.allocPrint(allocator, "fill {d} {d} {d} {d} {d} {d} minecraft:oak_fence", .{ side[0], cane_y, side[1], side[2], cane_y, side[3] }));
+        try list.append(allocator, .{ .from = .{ side[0], cane_y, side[1] }, .to = .{ side[2], cane_y, side[3] }, .block = "minecraft:oak_fence" });
     }
     return list.items;
 }

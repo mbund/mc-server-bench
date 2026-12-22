@@ -16,8 +16,6 @@ pub const Measure = struct {
     title: []const u8,
     unit: []const u8,
     path: []const []const u8,
-    /// Whether the value counts only where the server reports its own tick times.
-    reported: bool = false,
     /// Whether the value is a rate over the measured window, which a join burst has none of: its
     /// window lasts as long as its players take to join.
     rate: bool = false,
@@ -30,13 +28,14 @@ pub const Measure = struct {
 
 pub const measures = [_]Measure{
     .{ .title = "CPU time per tick", .unit = "ms", .path = &.{ "window", "cpu_ms_per_tick" } },
-    .{ .title = "Mean tick time (mspt)", .unit = "ms", .path = &.{ "window", "mspt", "mean_ms" }, .reported = true, .limit = .{ .value = config.limits.mspt, .label = "tick budget" } },
+    // A server that answered no tick report has no line, as no value is drawn at zero.
+    .{ .title = "Mean tick time (mspt)", .unit = "ms", .path = &.{ "window", "mspt", "mean_ms" }, .limit = .{ .value = config.limits.mspt, .label = "tick budget" } },
     .{ .title = "Received per player", .unit = "KB/s", .path = &.{ "window", "received_kb_per_s_per_player" }, .rate = true },
     // In a join burst, what each join took, in place of the rate.
     .{ .title = "Received per join", .unit = "MB", .path = &.{ "burst", "received", "mb_per_player" }, .scale = .linear },
     // Memory reads against the machine's, up to all of it, doubling at every line.
     .{ .title = "Peak memory", .unit = "GB", .path = &.{"peak_rss_mb"}, .factor = 1.0 / 1024.0, .scale = .log2 },
-    .{ .title = "Action acknowledged p99", .unit = "ms", .path = &.{ "window", "action_p99_ms" }, .limit = .{ .value = config.limits.action_p99_ms, .label = "limit" } },
+    .{ .title = "Placed block shown p99", .unit = "ms", .path = &.{ "window", "action_p99_ms" }, .limit = .{ .value = config.limits.action_p99_ms, .label = "limit" } },
     // In a join burst alone, as no other scenario times one: how long its players took to hold
     // their full view, the typical one and the last.
     .{ .title = "Join to full view, p50", .unit = "s", .path = &.{ "burst", "view", "p50_s" } },
@@ -67,10 +66,10 @@ pub const Panel = struct {
     top: ?f64 = null,
 };
 
-/// A fixed color for every server, so a server keeps its color in every chart. Seven hues that
-/// keep apart for every kind of color vision as neighbours, on light and dark pages alike. Lines
+/// A fixed color for every server, so a server keeps its color in every chart. Seven hues and a gray
+/// that keep apart for every kind of color vision as neighbours, on light and dark pages alike. Lines
 /// cross, so their names at the line ends and the legend tell them apart, never color alone.
-const colors = [_][]const u8{ "#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767" };
+const colors = [_][]const u8{ "#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#9085e9", "#e66767", "#8c8c8c" };
 
 comptime {
     if (std.enums.values(Server).len > colors.len) @compileError("every server needs a color of its own");
@@ -190,7 +189,7 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
 
     // Lines join consecutive results, leaving a gap where one is missing.
     for (panel.series) |series| {
-        const color = colors[@intFromEnum(series.server)];
+        const color = colors[@backingInt(series.server)];
         var previous: ?[2]f64 = null;
         for (series.values, 0..) |value, index| {
             const point: ?[2]f64 = if (plotted(value)) |v| .{ column(index, counts.len, left, right), scale(v, range, top, bottom) } else null;
@@ -199,7 +198,7 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
         }
     }
     for (panel.series) |series| {
-        const color = colors[@intFromEnum(series.server)];
+        const color = colors[@backingInt(series.server)];
         for (series.values, 0..) |value, index| if (plotted(value)) |v| {
             try writer.print("<circle class=\"ring\" cx=\"{d:.1}\" cy=\"{d:.1}\" r=\"4\" fill=\"{s}\" stroke-width=\"2\"><title>{s}, {d} {s}: {d:.2} {s}</title></circle>", .{ column(index, counts.len, left, right), scale(v, range, top, bottom), color, @tagName(series.server), counts[index], axis, v, panel.measure.unit });
         };
@@ -219,7 +218,7 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
     }
     std.mem.sort(Label, labels.items, {}, struct {
         fn higher(_: void, a: Label, b: Label) bool {
-            return if (a.value != b.value) a.value > b.value else @intFromEnum(a.server) < @intFromEnum(b.server);
+            return if (a.value != b.value) a.value > b.value else @backingInt(a.server) < @backingInt(b.server);
         }
     }.higher);
     const wanted = try allocator.alloc(f64, labels.items.len);
@@ -227,7 +226,7 @@ fn drawPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, x: f64, y: f6
     const placed = try allocator.alloc(f64, labels.items.len);
     stack(wanted, top, bottom, label_spacing, placed);
     for (labels.items, placed) |label, height| {
-        const color = colors[@intFromEnum(label.server)];
+        const color = colors[@backingInt(label.server)];
         const swatch = right + mark_offset;
         try writer.print("<line x1=\"{d:.1}\" y1=\"{d:.1}\" x2=\"{d:.1}\" y2=\"{d:.1}\" stroke=\"{s}\" stroke-width=\"2\"/><circle class=\"ring\" cx=\"{d:.1}\" cy=\"{d:.1}\" r=\"3.5\" fill=\"{s}\" stroke-width=\"1.5\"/>", .{ swatch, height, swatch + 16, height, color, swatch + 8, height, color });
         try writer.print("<text class=\"t1\" x=\"{d:.1}\" y=\"{d:.1}\">{s}</text>\n", .{ right + name_offset, height + 4, @tagName(label.server) });
@@ -373,7 +372,6 @@ test "memory on a machine of 15.6 GB reads on a log scale up to 15.6, not the ne
     try std.testing.expectEqual(@as(f64, 15.6), range.high);
     try std.testing.expectEqual(@as(f64, 1), range.fraction(15.6));
 }
-
 
 test "memory on a machine of 15.6 GB reads doubling from a power of two up to 15.6" {
     const range: Range = .logTo(2, 0.14, 15.6);

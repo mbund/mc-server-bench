@@ -3,10 +3,10 @@
 
 const std = @import("std");
 
+/// The Minecraft release every server in the bench runs, which the bots speak and the report
+/// names.
+pub const minecraft = "26.3";
 pub const port: u16 = 25700;
-/// Where the bench answers for Mojang's session server, which the servers built on vanilla ask
-/// who joining players are.
-pub const session_port: u16 = port + 1;
 /// The render distance bots ask for and servers are configured with.
 pub const view_distance = 8;
 /// The distance around players that servers tick, the render distance, as no server ticks chunks
@@ -20,25 +20,10 @@ pub fn maxPlayers(players: usize) usize {
 }
 /// Where Lightning Rod keeps its world, beside its caches, relative to its directory.
 pub const world = "world";
-/// Where Lightning Rod exports its tick samples, a link the bench makes to memory off the disk
-/// being measured.
-pub const metrics = "metrics";
-/// The file in Lightning Rod's directory that holds how many cows the cows scenario wants, as
-/// it has no console to summon them through. Its plugin reads it once a second.
-pub const cows_file = "cows";
-/// The file in Lightning Rod's directory that says which items an item scenario wants, on the
-/// ground or in the loop, and how many in all.
-pub const items_file = "items";
-/// The file in Lightning Rod's directory the bench appends a line to for each player to move, a
-/// name and where, as it has no console for /tp. Its plugin reads it a few times a second.
-pub const teleports_file = "teleports";
-/// The files the bench and Lightning Rod's warp plugin talk through, in the server's directory:
-/// a request to build the farm and the plugin's answer once it stands, then a request to run
-/// some ticks back to back and the answer once they ran, holding how many.
-pub const farm_file = "farm";
-pub const farm_built_file = "farm.built";
-pub const warp_file = "warp";
-pub const warped_file = "warped";
+
+/// A box of blocks, both corners inside it, and the block a fill or setblock names, whose default
+/// state it places, as every server's console takes it.
+pub const Fill = struct { from: [3]i32, to: [3]i32, block: []const u8 };
 
 /// What makes a step of players too many. A step that breaks one ends the run, recorded with the
 /// limit it broke, so the step before it is the most the server held. The report's charts draw
@@ -46,10 +31,10 @@ pub const warped_file = "warped";
 pub const limits = struct {
     /// The server falling behind, from the world time the bots receive.
     pub const tps = 19.0;
-    /// The longest a tick may take and keep up with 20 ticks a second.
+    /// The longest a tick may take and keep up with 20 ticks a second, drawn on the mspt chart.
     pub const mspt = 50.0;
-    /// The server acknowledging a player's action late: five ticks, its ticks or what it still has
-    /// to send that far behind.
+    /// The server showing a player the block it placed late: five ticks, its ticks or what it
+    /// still has to send that far behind.
     pub const action_p99_ms = 250.0;
     /// The bots' own CPUs this busy, past which they may read what the server sent late enough to
     /// break the other limits themselves. A step that reaches it measured the bots rather than the

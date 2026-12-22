@@ -62,6 +62,13 @@ runs:
     - uses: actions/cache/restore@v5
       with:
         path: |
+          servers/soulshale/soulshale-0.1.0-beta.25-mc26.3-linux-x86_64
+          servers/soulshale/vanilla
+        key: ${{ fromJSON(inputs.needs).build-soulshale.outputs.key }}
+        fail-on-cache-miss: true
+    - uses: actions/cache/restore@v5
+      with:
+        path: |
           servers/vanilla
           servers/paper
           servers/folia

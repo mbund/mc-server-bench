@@ -10,9 +10,10 @@ const clock_ticks = 100;
 pub const Usage = struct {
     /// User and system CPU time of every thread the process ever ran.
     cpu_ns: u64 = 0,
-    /// Resident memory now and at its peak.
+    /// Memory the process itself holds resident: its own pages and the shared memory it made,
+    /// RssAnon and RssShmem, the same for every server. Mapped files, its binary, a JVM's jars
+    /// and the page cache of its world, are left out, as the kernel drops them under pressure.
     rss_bytes: u64 = 0,
-    peak_rss_bytes: u64 = 0,
     threads: u64 = 0,
     /// Bytes the process made the storage layer read and write: disk traffic, not cache hits.
     disk_read_bytes: u64 = 0,
@@ -43,8 +44,7 @@ pub fn sample(pid: linux.pid_t) !Usage {
     usage.cpu_ns = ticks * (std.time.ns_per_s / clock_ticks);
 
     const status = try readProc(try std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{pid}, 0), &buffer);
-    usage.rss_bytes = field(status, "VmRSS:") * 1024;
-    usage.peak_rss_bytes = field(status, "VmHWM:") * 1024;
+    usage.rss_bytes = (field(status, "RssAnon:") + field(status, "RssShmem:")) * 1024;
 
     const io = try readProc(try std.fmt.bufPrintSentinel(&path, "/proc/{d}/io", .{pid}, 0), &buffer);
     usage.read_chars = field(io, "rchar:");
@@ -105,12 +105,11 @@ pub fn pin(cpus: []const u8) !void {
 test "a process can read its own usage" {
     const usage = try sample(linux.getpid());
     try std.testing.expect(usage.rss_bytes > 0 and usage.threads >= 1);
-    try std.testing.expect(usage.peak_rss_bytes >= usage.rss_bytes);
 }
 
 test "fields read past their labels" {
-    try std.testing.expectEqual(@as(u64, 1234), field("Name:\tx\nVmRSS:\t    1234 kB\n", "VmRSS:"));
-    try std.testing.expectEqual(@as(u64, 0), field("Name:\tx\n", "VmRSS:"));
+    try std.testing.expectEqual(@as(u64, 1234), field("Name:\tx\nRssAnon:\t    1234 kB\n", "RssAnon:"));
+    try std.testing.expectEqual(@as(u64, 0), field("Name:\tx\n", "RssAnon:"));
 }
 
 /// The CPUs of the server and of the bots when not given. The bots, which cost little, get a

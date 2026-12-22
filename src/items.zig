@@ -79,20 +79,13 @@ pub fn groundKind(index: usize) []const u8 {
 }
 
 /// What flows round the loop. None is ever picked up, which also keeps the items apart however
-/// close they crowd: vanilla merges no item that cannot be picked up.
+/// close they crowd: vanilla merges no item that cannot be picked up. Only the tracers are.
 pub const loop_kind = "minecraft:cobblestone";
 pub const loop_age = -32767;
 pub const loop_pickup_delay = 32767;
 
 /// A box of blocks, from one corner to the other, relative to the loop's base.
-pub const Fill = struct {
-    from: [3]i32,
-    to: [3]i32,
-    /// The block as a fill names it, with its default state: Pumpkin's fill takes no state.
-    block: []const u8,
-    /// The block's full state, where its default leaves a state out, for Lightning Rod's plugin.
-    state: ?[]const u8 = null,
-};
+pub const Fill = config.Fill;
 
 /// The places of the loop's channel, a block wide round a square of 10 by 10, clockwise from
 /// above: east along its north side, south, west and north again.
@@ -121,15 +114,46 @@ pub const loop_fills = [_]Fill{
     .{ .from = .{ 10, 0, 0 }, .to = .{ 10, 0, 9 }, .block = "minecraft:glass" },
     .{ .from = .{ 1, 0, 1 }, .to = .{ 8, 0, 8 }, .block = "minecraft:glass" },
     .{ .from = .{ -1, 1, -1 }, .to = .{ 10, 1, 10 }, .block = "minecraft:glass" },
-} ++ stretch(4) ++ stretch(13) ++ stretch(22) ++ stretch(31);
+} ++ stretch(4) ++ stretch(13) ++ stretch(22) ++ stretch(31) ++ [_]Fill{
+    // The opening over the station, where the player stands in the channel.
+    .{ .from = .{ loopCell(station)[0], 1, loopCell(station)[1] }, .to = .{ loopCell(station)[0], 1, loopCell(station)[1] }, .block = "minecraft:air" },
+};
+
+/// The place along the loop where the player stands in its channel, its head through an opening
+/// in the glass above: halfway along the north side's stretch, where the water runs deep enough
+/// to carry what falls in.
+pub const station = 8;
+
+/// Where the player stands at the station, on the ice under the water.
+pub fn stationPosition(base: [3]i32) [3]f64 {
+    const cell = loopCell(station);
+    return .{ @as(f64, @floatFromInt(base[0] + cell[0])) + 0.5, @floatFromInt(base[1]), @as(f64, @floatFromInt(base[2] + cell[1])) + 0.5 };
+}
+
+/// How the flow is measured, alike on every server: by what the protocol must carry for the scene
+/// to work at all, as no server need send items' moves while its clients step them themselves.
+/// The player at the station drops tracers into the channel, one a tick while fewer than these
+/// are in the loop, and picks each up as it comes round again, which the server tells it of as it
+/// tells every player who picks up an item. A tracer it picks up it drops again as a new one.
+pub const tracers = 8;
+
+/// The tracers' kind: one that does not stack, so no two ever merge, and none merges with the
+/// loop's items, which cannot be picked up.
+pub const tracer_kind = "minecraft:saddle";
+
+/// The game ticks a tracer must have been in the loop to count as having come round: a dropped
+/// item waits 40 ticks before it can be picked up, so one that never left the station is picked
+/// up again after 40, and the game time the server sends once a second is up to 20 ticks behind
+/// at either end. A lap takes several times as long.
+pub const lap_ticks_least = 80;
 
 /// A stretch's sign at `index` along the loop, then its source.
 fn stretch(index: usize) [2]Fill {
     const sign = loopCell(index);
     const source = loopCell(index + 1);
     return .{
-        .{ .from = .{ sign[0], 0, sign[1] }, .to = .{ sign[0], 0, sign[1] }, .block = "minecraft:oak_sign", .state = "minecraft:oak_sign[rotation=0,waterlogged=false]" },
-        .{ .from = .{ source[0], 0, source[1] }, .to = .{ source[0], 0, source[1] }, .block = "minecraft:water", .state = "minecraft:water[level=0]" },
+        .{ .from = .{ sign[0], 0, sign[1] }, .to = .{ sign[0], 0, sign[1] }, .block = "minecraft:oak_sign" },
+        .{ .from = .{ source[0], 0, source[1] }, .to = .{ source[0], 0, source[1] }, .block = "minecraft:water" },
     };
 }
 
@@ -162,17 +186,10 @@ test "the loop is a closed channel round its square, each step to a neighbour" {
     try std.testing.expectEqual(@as(usize, loop_length), 4 * 9);
 }
 
-/// How a server's console summons an item: with vanilla's NBT, or SteelMC's, whose summon takes
-/// the stack, age and pickup delay as arguments instead.
-pub const Syntax = enum { nbt, steel };
-
 /// The command that summons an item, whose NBT types every server reads, Pumpkin's strictly:
 /// the count an int, the age and pickup delay shorts.
-pub fn summon(buffer: []u8, syntax: Syntax, at: [3]f64, kind: []const u8, age: i32, pickup_delay: i32) ![]const u8 {
-    return switch (syntax) {
-        .nbt => std.fmt.bufPrint(buffer, "summon minecraft:item {d:.4} {d:.4} {d:.4} {{Item:{{id:\"{s}\",count:1}},Age:{d}s,PickupDelay:{d}s}}", .{ at[0], at[1], at[2], kind, age, pickup_delay }),
-        .steel => std.fmt.bufPrint(buffer, "summon minecraft:item {d:.4} {d:.4} {d:.4} {s} {d} {d}", .{ at[0], at[1], at[2], kind, age, pickup_delay }),
-    };
+pub fn summon(buffer: []u8, at: [3]f64, kind: []const u8, age: i32, pickup_delay: i32) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "summon minecraft:item {d:.4} {d:.4} {d:.4} {{Item:{{id:\"{s}\",count:1}},Age:{d}s,PickupDelay:{d}s}}", .{ at[0], at[1], at[2], kind, age, pickup_delay });
 }
 
 test "items on the ground keep apart from their kind and within Paper's reach" {
@@ -211,16 +228,13 @@ test "every kind of item on the ground is one of its own, and one the game has" 
         try std.testing.expect(Registry.itemId(kind) != null);
         for (ground_kinds[0..index]) |other| try std.testing.expect(!std.mem.eql(u8, kind, other));
     }
+    try std.testing.expect(Registry.itemId(tracer_kind) != null);
 }
 
 test "summon commands carry the item's NBT as every server reads it" {
     var buffer: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
         "summon minecraft:item 1.2500 66.1000 4.5000 {Item:{id:\"minecraft:cobblestone\",count:1},Age:-32767s,PickupDelay:32767s}",
-        try summon(&buffer, .nbt, .{ 1.25, 66.1, 4.5 }, loop_kind, loop_age, loop_pickup_delay),
-    );
-    try std.testing.expectEqualStrings(
-        "summon minecraft:item 1.2500 66.1000 4.5000 minecraft:cobblestone -32767 0",
-        try summon(&buffer, .steel, .{ 1.25, 66.1, 4.5 }, loop_kind, ground_age, 0),
+        try summon(&buffer, .{ 1.25, 66.1, 4.5 }, loop_kind, loop_age, loop_pickup_delay),
     );
 }
