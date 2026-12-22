@@ -194,7 +194,8 @@ pub fn startSpot(configuration: bot_module.Configuration, bot: *const Bot, count
         .explore => .{ bot.home()[0], cruise_altitude, bot.home()[2] },
         .build => buildTarget(bot, count),
         .@"item-loop" => station(bot),
-        .cows, .warp, .items, .@"join-burst", .@"tnt-water", .@"tnt-chain" => null,
+        .warp => @import("farm.zig").away_spot,
+        .cows, .items, .@"join-burst", .@"tnt-water", .@"tnt-chain" => null,
     };
 }
 

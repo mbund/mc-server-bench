@@ -31,7 +31,8 @@ pub const Fill = struct { from: [3]i32, to: [3]i32, block: []const u8 };
 pub const limits = struct {
     /// The server falling behind, from the world time the bots receive.
     pub const tps = 19.0;
-    /// The longest a tick may take and keep up with 20 ticks a second, drawn on the mspt chart.
+    /// The longest a tick may take and keep up with 20 ticks a second, as the server reports its
+    /// ticks, its busiest region's on a server that ticks regions apart.
     pub const mspt = 50.0;
     /// The server showing a player the block it placed late: five ticks, its ticks or what it
     /// still has to send that far behind.

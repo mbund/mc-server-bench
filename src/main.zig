@@ -616,6 +616,14 @@ const Run = struct {
         return done;
     }
 
+    /// Whether every player is where its scenario starts, holding the whole view around it.
+    fn placedViewed(self: *Run) bool {
+        for (self.swarm.joining()) |*each| {
+            if (each.phase.load(.acquire) == .failed or each.counters.get(.placed_view_ns) == 0) return false;
+        }
+        return true;
+    }
+
     /// Whether every player moved holds the whole view around where it was moved to.
     fn placedViews(self: *Run) bool {
         for (self.swarm.joining()) |*each| {
@@ -929,15 +937,16 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
     return .{ .held = last.limit.len == 0, .startup = startup orelse .{ .startup_s = base.startup_s, .first_chunk_s = base.first_chunk_s, .full_view_s = base.full_view_s } };
 }
 
-/// Measures how fast a server runs ticks with no one online: it builds the farm, runs the warp's
-/// ticks back to back as /tick sprint does, then a player joins to check every cane grew three
-/// tall and every cow is there. Nothing goes over the network while the ticks run.
+/// Measures how fast a server runs ticks with no one near: it builds the farm, moves its player a
+/// thousand blocks away, runs the warp's ticks back to back as /tick sprint does, timed by the game
+/// time that player is sent, then a player joins to check every cane grew three tall and every
+/// cow is there.
 /// How often the bench asks every server for a tick report while it measures: vanilla's report
 /// covers the last 100 ticks, five seconds, so one every five seconds covers the window.
 const tick_query_interval_ns = 5 * std.time.ns_per_s;
 
-/// How long the bench waits after each answer of the game time before asking again, while a warp
-/// runs: short, so little of the time after it ends is timed.
+/// How often the bench looks at the game time its player was last sent while a warp runs: short,
+/// so little of the time after it ends is timed.
 const warp_poll_ms = 20;
 
 fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, settings: Settings, kind: server_module.Kind, results_path: []const u8, host: Host) !void {
@@ -971,7 +980,9 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         .kind = kind,
         .root = root,
         .directory = directory,
-        .players = 1,
+        // The player that timed the warp may not be gone yet from a server as the one that checks
+        // the farm joins.
+        .players = 2,
         .cows = 0,
         .cpus = settings.server_cpus.?,
         .java_heap_mb = settings.java_heap_mb,
@@ -989,8 +1000,8 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
     result.startup_s = seconds(now() - launched);
     try server.configure();
 
-    // A player stands in the farm while it is built, to see every block and cow come, then
-    // leaves before the warp, which runs with no one online.
+    // A player stands in the farm while it is built, to see every block and cow come, then waits
+    // out the warp far from it, timing it by the game time the server sends it.
     std.log.info("{s} warp: building the farm", .{@tagName(kind)});
     const build_start = now();
     const failed_frames = openDirectory(allocator, directory);
@@ -1009,8 +1020,12 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         error.BuilderNeverViewed
     else
         server.buildFarm(allocator, builder);
-    builder.stop();
-    built catch |err| {
+    const away: anyerror!void = if (built) |_| moved: {
+        try server.teleport(builder.bots[0].label(), farm.away_spot);
+        if (!try building.wait(120, Run.placedViewed)) break :moved error.NeverViewedAway;
+    } else |err| err;
+    away catch |err| {
+        builder.stop();
         // A server that never confirms the farm cannot warp it, which the results say rather
         // than leaving the server out.
         result.limit = switch (err) {
@@ -1018,6 +1033,7 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
             error.BuilderNeverViewed => "the player that watches the farm built had no full view",
             error.FarmNotBuilt => "the player never saw the farm's blocks",
             error.CowsNotSummoned => "the player never saw the farm's cows",
+            error.NeverViewedAway => "the player moved away from the farm had no full view there",
             else => @errorName(err),
         };
         try problems.append(allocator, result.limit);
@@ -1031,26 +1047,38 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         return;
     };
     result.warp.build_s = seconds(now() - build_start);
-    // Lighting and the fills' block updates finish, and the player is gone, before the warp.
+    // Lighting and the fills' block updates finish before the warp, and the player is sent the
+    // game time again where it waits.
     try io.sleep(.fromSeconds(5), .awake);
 
-    // The clock starts once the server answered the game time asked right after the sprint, so
-    // it took the sprint, and stops at the first answer the sprint's last tick passed. Asked again
-    // a moment after each answer, every server alike, so at most a tick at normal speed after
-    // the sprint ends is timed.
+    // Timed by the protocol alike on every server: from asking for the sprint until the player is
+    // sent a game time its ticks reached, counted from the last one it was sent before. Servers
+    // send it every 20 ticks, a sprint's too, so a little of the sprint's end may go untimed
+    // but none of the normal ticks after it.
     std.log.info("{s} warp: running {d} ticks", .{ @tagName(kind), farm.warp_ticks });
     const first = try process.sample(server.pid);
     var rss_max = first.rss_bytes;
-    const from = try server.startWarp(farm.warp_ticks);
+    const from, const told = builder.gameTime();
+    // Every server sends the game time at least once a second, which the player waited five.
+    if (told == 0) {
+        builder.stop();
+        return error.NoGameTime;
+    }
     const warp_start = now();
+    try server.sprint(farm.warp_ticks);
     var finished = false;
     while (!finished) {
         if (now() - warp_start > settings.warp_limit_s * std.time.ns_per_s) break;
         try io.sleep(.fromMilliseconds(warp_poll_ms), .awake);
-        finished = try server.gameTime(30) >= from + farm.warp_ticks;
+        if (server.exited.load(.acquire)) {
+            builder.stop();
+            return error.ServerExited;
+        }
+        finished = builder.gameTime()[0] >= from + farm.warp_ticks;
         rss_max = @max(rss_max, (try process.sample(server.pid)).rss_bytes);
     }
     const warp_end = now();
+    builder.stop();
     const last = try process.sample(server.pid);
     result.warp.seconds = seconds(warp_end - warp_start);
     result.warp.rss_mb_max = megabytes(rss_max);
@@ -1064,8 +1092,11 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         try problems.append(allocator, result.limit);
     }
 
-    // One player joins to check the farm.
-    const swarm = try bot.Swarm.init(allocator, swarm_configuration, 1, 1);
+    // One player joins to check the farm, new to the server, which would put the one that timed
+    // the warp back where it left, far from the farm.
+    var check_configuration = swarm_configuration;
+    check_configuration.name = "check";
+    const swarm = try bot.Swarm.init(allocator, check_configuration, 1, 1);
     var run: Run = .{ .allocator = allocator, .io = io, .server = server, .swarm = swarm, .started_ns = launched, .memory_limit_mb = host.memory_mb * limits.memory_share };
     try swarm.start();
     swarm.admit(1);
@@ -1292,6 +1323,12 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         try std.fmt.allocPrint(allocator, "{d} {s} disconnected", .{ failed, if (failed == 1) "player was" else "players were" })
     else if (!bursting and window.tps < limits.tps)
         try std.fmt.allocPrint(allocator, "{d:.1} TPS", .{window.tps})
+    // The world time a player is sent counts the ticks of the part of the world around it alone
+    // on a server that ticks regions apart (Folia), which keeps time while a region further off
+    // falls behind. The ticks the server reports, its busiest region's, are held to the same 20
+    // a second, which a server ticking one world falls under as its TPS does.
+    else if (!bursting and window.mspt.reports != 0 and window.mspt.mean_ms > limits.mspt)
+        try std.fmt.allocPrint(allocator, "mspt {d:.1}", .{window.mspt.mean_ms})
     else if (!bursting and window.actions != 0 and window.action_p99_ms > limits.action_p99_ms)
         try std.fmt.allocPrint(allocator, "placed block shown p99 {d:.0} ms", .{window.action_p99_ms})
     else if (chunkless != 0)

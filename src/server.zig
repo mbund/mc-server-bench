@@ -237,9 +237,6 @@ pub const Server = struct {
     pending_mean: ?f64 = null,
     /// Folia's health report began, and its busiest region's line is still to come.
     health_pending: bool = false,
-    /// The game time the console last answered, and how many times it did.
-    game_time: std.atomic.Value(u64) = .init(0),
-    game_times: std.atomic.Value(u32) = .init(0),
 
     pub fn start(allocator: std.mem.Allocator, io: std.Io, options: Options) !*Server {
         try prepare(allocator, io, options);
@@ -309,25 +306,10 @@ pub const Server = struct {
         }
     }
 
-    /// Asks the server to run `ticks` back to back, as /tick sprint does, returning the game time
-    /// it answers right after, once it took the sprint, as a console carries out lines in order.
-    pub fn startWarp(self: *Server, ticks: u64) !u64 {
+    /// Asks the server to run `ticks` back to back, as /tick sprint does.
+    pub fn sprint(self: *Server, ticks: u64) !void {
         var buffer: [64]u8 = undefined;
         try self.console(try std.fmt.bufPrint(&buffer, "tick sprint {d}", .{ticks}));
-        return self.gameTime(30);
-    }
-
-    /// The game time, as `time query gametime` answers, which every server is asked alike.
-    pub fn gameTime(self: *Server, limit_s: u64) !u64 {
-        const seen = self.game_times.load(.acquire);
-        try self.console("time query gametime");
-        const started = now();
-        while (self.game_times.load(.acquire) < seen + 1) {
-            if (self.exited.load(.acquire)) return error.ServerExited;
-            if (now() - started > limit_s * std.time.ns_per_s) return error.NoGameTime;
-            try self.io.sleep(.fromMilliseconds(5), .awake);
-        }
-        return self.game_time.load(.acquire);
     }
 
     /// Sets `fills` in order, offset by `base`, each once the swarm's bots saw the one before it
@@ -477,14 +459,8 @@ pub const Server = struct {
         return count;
     }
 
-    /// Reads the console's answers the bench waits for: the game time and tick reports.
+    /// Reads the console's answers the bench waits for: tick reports.
     fn parse(self: *Server, line: []const u8) void {
-        // Releases since 26.2 answer "The game time is 1185 tick(s)", older ones "The time is 1185".
-        if (number(line, "The game time is ") orelse number(line, "The time is ")) |time| {
-            self.game_time.store(@intFromFloat(time), .release);
-            _ = self.game_times.fetchAdd(1, .release);
-            return;
-        }
         // Folia answers `tps` with a health report that lists its busiest regions first, each with
         // a line over the last 15 seconds: "5.2% util at 2.61 MSPT at 20.00 TPS". The busiest
         // region's tick time is the server's, as the slowest region is what falls behind first,
@@ -775,7 +751,9 @@ fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !voi
 /// settings file the server did not write itself and that names none starts with the vanilla
 /// profile instead. It asks GitHub for newer releases after it starts, which no other server here
 /// does, so it does not, and it finds vanilla's data in its cache folder, which setup.sh made from
-/// the vanilla jar, where it would fetch it from Mojang in each new folder.
+/// the vanilla jar, where it would fetch it from Mojang in each new folder. It lets 1000 players a
+/// tick finish joining, the most it allows, where Paper and Folia are set past what the bench
+/// ever brings at once.
 fn prepareSoulshale(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     const cache = try std.fs.path.join(allocator, &.{ options.directory, "cache" });
     try std.Io.Dir.cwd().createDirPath(io, cache);
@@ -816,7 +794,7 @@ fn prepareSoulshale(allocator: std.mem.Allocator, io: std.Io, options: Options) 
         \\memory-percent = "disabled"
         \\
         \\[security]
-        \\max-joins-per-tick = 4096
+        \\max-joins-per-tick = 1000
         \\max-pending-connections = {d}
         \\
         \\[updates]
@@ -850,9 +828,9 @@ pub fn now() u64 {
 }
 
 test "console numbers parse with and without color codes" {
-    try std.testing.expectEqual(@as(?f64, 1185), number("The game time is 1185 tick(s)", "The game time is "));
-    try std.testing.expectEqual(@as(?f64, 1185), number("[INFO]: The game time is \x1b[32m1185 tick(s)", "The game time is "));
-    try std.testing.expectEqual(@as(?f64, null), number("Done (0.497s)!", "The game time is "));
+    try std.testing.expectEqual(@as(?f64, 1.5), number("Average time per tick: 1.5ms (Target: 50.0ms)", "Average time per tick: "));
+    try std.testing.expectEqual(@as(?f64, 1.5), number("[INFO]: Average time per tick: \x1b[32m1.5ms", "Average time per tick: "));
+    try std.testing.expectEqual(@as(?f64, null), number("Done (0.497s)!", "Average time per tick: "));
 }
 
 test "tick report lines parse with and without color codes" {

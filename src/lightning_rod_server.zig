@@ -77,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
 /// The console every other server in the bench reads its commands from: the bench writes the
 /// same lines to Lightning Rod's standard input as to theirs, and this carries out the ones the
 /// bench sends, as vanilla's commands do, a tick's worth of lines a tick. What a console answers,
-/// only the game time is read, so only that is written back, in vanilla's words.
+/// only the tick report is read, so only that is written back, in vanilla's words.
 const Console = struct {
     pub const id = "mc_server_bench:console";
     pub const Configuration = struct {};
@@ -92,7 +92,6 @@ const Console = struct {
         domains: *Domains,
         worlds: *vanilla.VanillaWorlds,
         tick_rate: *lightning_rod.TickRate,
-        time: *vanilla.Time,
         metrics: *lightning_rod.metrics.Registry,
     };
 
@@ -227,10 +226,6 @@ const Console = struct {
             } else if (std.mem.eql(u8, sub, "sprint")) {
                 self.deps.tick_rate.sprint(try std.fmt.parseInt(u64, words.next() orelse return error.InvalidCommand, 10));
             } else return error.InvalidCommand;
-        } else if (std.mem.eql(u8, verb, "time")) {
-            var buffer: [64]u8 = undefined;
-            const answer = try std.fmt.bufPrint(&buffer, "The game time is {d} tick(s)\n", .{self.deps.time.game_time});
-            _ = linux.write(1, answer.ptr, answer.len);
         } else if (!std.mem.eql(u8, verb, "gamerule")) {
             // Its game rules are vanilla's defaults but for what the bench sets on the others,
             // which it has none of: no mob spawns on its own, no respawn radius, no locator bar.

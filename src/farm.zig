@@ -74,6 +74,11 @@ pub fn atSummonSpot(at: [3]f64) bool {
     return false;
 }
 
+/// Where the warp's player waits out the warp: on the flat world's grass a thousand blocks east
+/// of the farm, far past every range at which a server counts a player near its mobs, so the farm
+/// runs as it would with no one online while the player is still sent the game time.
+pub const away_spot = [3]f64{ 1024.5, ground_y + 1, 0.5 };
+
 /// The ticks the warp runs. Vanilla ticks `randomTickSpeed` (3) random blocks of each section a
 /// tick, so a block is ticked 3/4096 times a tick, and cane grows a block every 16 random ticks
 /// on its top block, 32 from one block tall to three. Over this many ticks a block expects 90, and
@@ -85,6 +90,10 @@ pub const Fill = @import("config.zig").Fill;
 /// Every fill the farm is built from, in order: the ground, then water, then cane, which needs
 /// water beside it, then the fence. Each fills at most one row, well within what one fill may
 /// change.
+/// The most fills the farm can be built from: the ground, a water or cane row for each row inside
+/// the fence, and the fence's four sides.
+pub const most_fills: usize = 1 + (block_max[1] - block_min[1] - 1) + 4;
+
 pub fn fills(allocator: std.mem.Allocator) ![]const Fill {
     var list: std.ArrayList(Fill) = .empty;
     const x0 = block_min[0] + 1;
@@ -107,7 +116,7 @@ pub fn fills(allocator: std.mem.Allocator) ![]const Fill {
     }) |side| {
         try list.append(allocator, .{ .from = .{ side[0], cane_y, side[1] }, .to = .{ side[2], cane_y, side[3] }, .block = "minecraft:oak_fence" });
     }
-    return list.items;
+    return list.toOwnedSlice(allocator);
 }
 
 test "every cane is beside water and the farm is the size it says" {
@@ -294,4 +303,10 @@ test "a chunk packet's farm cane is read three tall where it is and short where 
     const tally = try checkChunk(packet.items, Fake.isCane);
     try std.testing.expectEqual(planted - 1, tally.full);
     try std.testing.expectEqual(@as(u32, 1), tally.short);
+}
+
+test "the farm's fills stay within the most it is said to need" {
+    const built = try fills(std.testing.allocator);
+    defer std.testing.allocator.free(built);
+    try std.testing.expect(built.len <= most_fills);
 }

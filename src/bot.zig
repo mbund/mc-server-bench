@@ -9,6 +9,7 @@ const java = @import("minecraft_java");
 const scenario = @import("scenario.zig");
 const farm = @import("farm.zig");
 const items = @import("items.zig");
+const tnt = @import("tnt.zig");
 const cfb8 = @import("cfb8.zig");
 
 pub const Version = protocols.version(@import("config.zig").minecraft);
@@ -1517,6 +1518,9 @@ pub const Configuration = struct {
     /// with what its input held, for telling a server that sent bad bytes from a bot that lost
     /// its place.
     failed_frames: ?linux.fd_t = null,
+    /// What the bots' names start with, before their index: a swarm whose players must not be
+    /// taken for an earlier one's, which a server keeps where they left, names them apart.
+    name: []const u8 = "bot",
 };
 
 /// A frame a bot read: its packet id, its length on the wire and decoded.
@@ -1611,9 +1615,11 @@ const Worker = struct {
 
             // Most passes are for one bot's action, or for what a few received. Only those that
             // read or tick look at every bot.
+            // The warp's player acts on nothing: it watches the farm built and timed, which its
+            // blocks would change.
             const every = reading or ticking;
             if (every) for (swarm.bots[self.first..self.last], self.due) |*bot, *due| {
-                due.* = if (bot.phase.load(.monotonic) == .play and bot.spawned) bot.action_due_ns else std.math.maxInt(u64);
+                due.* = if (bot.phase.load(.monotonic) == .play and bot.spawned and swarm.config.kind != .warp) bot.action_due_ns else std.math.maxInt(u64);
             };
             var next_action: u64 = std.math.maxInt(u64);
             for (self.due) |due| next_action = @min(next_action, due);
@@ -1803,13 +1809,15 @@ const Worker = struct {
 /// corner a later fill covers waits for the later block. An air corner is waited for only where
 /// an earlier fill put a block, as air set on air changes nothing a server sends.
 pub const Watches = struct {
-    pub const most = 64;
+    /// Fills one build waits for, the largest of the farm, the item loop and the TNT box.
+    pub const most_fills: usize = @max(farm.most_fills, items.loop_fills.len, tnt.box_fills);
     const Box = struct { from: [3]i32, to: [3]i32, block: u16 };
     const Watch = struct { position: [3]i32, block: u16, seen: std.atomic.Value(bool) = .init(false) };
 
-    boxes: [most]Box = undefined,
+    boxes: [most_fills]Box = undefined,
     box_count: usize = 0,
-    watches: [most]Watch = undefined,
+    /// Two corners a fill.
+    watches: [2 * most_fills]Watch = undefined,
     /// Watches the bots look at, published after each is written.
     count: std.atomic.Value(usize) = .init(0),
     unseen: std.atomic.Value(usize) = .init(0),
@@ -1836,13 +1844,13 @@ pub const Watches = struct {
         for ([_][3]i32{ box.from, box.to }) |corner| {
             if (self.watching(corner)) continue;
             if (block == air and !self.covered(corner)) continue;
-            if (self.count.load(.acquire) == most) return error.TooManyWatches;
+            if (self.count.load(.acquire) == self.watches.len) return error.TooManyWatches;
             const index = self.count.load(.acquire);
             self.watches[index] = .{ .position = corner, .block = block };
             _ = self.unseen.fetchAdd(1, .release);
             self.count.store(index + 1, .release);
         }
-        if (self.box_count == most) return error.TooManyWatches;
+        if (self.box_count == self.boxes.len) return error.TooManyWatches;
         self.boxes[self.box_count] = box;
         self.box_count += 1;
     }
@@ -1953,7 +1961,7 @@ pub const Swarm = struct {
                 adds.* = .empty;
                 bot.item_adds = adds;
             }
-            bot.name_len = @intCast((try std.fmt.bufPrint(&bot.name, "bot_{d}", .{index})).len);
+            bot.name_len = @intCast((try std.fmt.bufPrint(&bot.name, "{s}_{d}", .{ config.name, index })).len);
         }
         for (self.workers, 0..) |*worker, index| {
             const first = bots * index / workers;

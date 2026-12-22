@@ -83,7 +83,10 @@ fn origin(load: Load, count: usize, centre: [3]f64) [3]i32 {
 
 /// The box: its walls, then its inside, water or air, as the fills place them. A box built again
 /// for a later step clears whatever an earlier one left inside it.
-pub fn boxFills(load: Load, count: usize, centre: [3]f64) [2]Fill {
+/// How many fills the box is built from.
+pub const box_fills = 2;
+
+pub fn boxFills(load: Load, count: usize, centre: [3]f64) [box_fills]Fill {
     const low = origin(load, count, centre);
     const size = inside(load, count);
     const high: [3]i32 = .{ low[0] + size[0] - 1, low[1] + size[1] - 1, low[2] + size[2] - 1 };
