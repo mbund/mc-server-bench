@@ -624,6 +624,7 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
             try cwd.writeFile(io, .{ .sub_path = try path(allocator, options.directory, "pumpkin.toml"), .data = try std.fmt.allocPrint(allocator,
                 \\default_gamemode = "Creative"
                 \\default_difficulty = "Easy"
+                \\spawn_protection = 0
                 \\seed = "{s}"
                 \\
                 \\[networking.java]

@@ -81,6 +81,8 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         \\- **Action p99 ms** is how long a block each player places a little above its head about
         \\  once a second takes to be shown to it, as the server shows every player in view: a change
         \\  to the world, so a tick and what the server still has to send, the delay players feel.
+        \\  Each goes in an air cell within reach that no other player's block is in, and a player with
+        \\  none places nothing that time. One not shown in 5 s counts as the time waited.
         \\- **Peak RAM MB** is the most memory the server held of its own, RssAnon and RssShmem, of
         \\  any sample once a second: mapped files, its binary, a JVM's jars and its world's page
         \\  cache, are left out, the same for every server.

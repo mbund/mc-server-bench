@@ -708,6 +708,10 @@ const Run = struct {
         return self.swarm.total(.cows_seen) >= self.cows;
     }
 
+    fn timeHeard(self: *Run) bool {
+        return self.swarm.gameTime()[1] != 0;
+    }
+
     fn observerViewed(self: *Run) bool {
         const observer = &self.swarm.bots[0];
         return observer.phase.load(.acquire) == .failed or observer.counters.get(.viewed_ns) != 0;
@@ -1227,6 +1231,10 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     // A chain's window starts as a cube is lit, so a window of whole periods holds whole chains,
     // the same number on every server, rather than whatever parts of them its start cut.
     if (run.tnt_load == .chain) _ = try run.wait(tnt.periodNs(.chain) / std.time.ns_per_s + 1, Run.periodStarting);
+    // The window's ticks are counted from a world time the bots heard, which a server sends a
+    // player a moment after it joins, as late as a second on: a join burst's first step has none
+    // before it.
+    _ = try run.wait(2, Run.timeHeard);
 
     run.phase = "measure";
     try run.sample();
@@ -1323,10 +1331,10 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         try std.fmt.allocPrint(allocator, "{d} {s} disconnected", .{ failed, if (failed == 1) "player was" else "players were" })
     else if (!bursting and window.tps < limits.tps)
         try std.fmt.allocPrint(allocator, "{d:.1} TPS", .{window.tps})
-    // The world time a player is sent counts the ticks of the part of the world around it alone
-    // on a server that ticks regions apart (Folia), which keeps time while a region further off
-    // falls behind. The ticks the server reports, its busiest region's, are held to the same 20
-    // a second, which a server ticking one world falls under as its TPS does.
+        // The world time a player is sent counts the ticks of the part of the world around it alone
+        // on a server that ticks regions apart (Folia), which keeps time while a region further off
+        // falls behind. The ticks the server reports, its busiest region's, are held to the same 20
+        // a second, which a server ticking one world falls under as its TPS does.
     else if (!bursting and window.mspt.reports != 0 and window.mspt.mean_ms > limits.mspt)
         try std.fmt.allocPrint(allocator, "mspt {d:.1}", .{window.mspt.mean_ms})
     else if (!bursting and window.actions != 0 and window.action_p99_ms > limits.action_p99_ms)

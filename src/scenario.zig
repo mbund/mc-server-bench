@@ -214,7 +214,8 @@ pub fn step(configuration: bot_module.Configuration, bot: *Bot, count: usize) !v
     try bot.confirm(false);
     switch (configuration.kind) {
         .idle => try idle(bot),
-        .cows, .warp, .items, .@"join-burst", .@"tnt-water", .@"tnt-chain" => try still(bot),
+        .cows, .items, .@"join-burst", .@"tnt-water", .@"tnt-chain" => try still(bot),
+        .warp => try waitAway(bot),
         .wander => try wander(bot),
         .spread => try spread(bot, configuration.terrain),
         .explore => try explore(bot),
@@ -227,6 +228,14 @@ pub fn step(configuration: bot_module.Configuration, bot: *Bot, count: usize) !v
 /// A vanilla client that does not move still reports its position once a second.
 fn still(bot: *Bot) !void {
     if ((bot.ticks + bot.index) % 20 == 0) try bot.move(false);
+}
+
+/// The warp's player, once moved away from the farm, steps a little from where it was put, as a
+/// player does, then stands: Pumpkin sends a player moved the chunks around it only once it moves.
+fn waitAway(bot: *Bot) !void {
+    if (!bot.placed) return still(bot);
+    const away = @import("farm.zig").away_spot;
+    if (try travel(bot, .{ away[0] + 0.25, away[1], away[2] }, travel_speed)) try still(bot);
 }
 
 /// The bot's place at the item loop's station, from where it spawned, as the loop's.

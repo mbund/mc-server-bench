@@ -126,23 +126,30 @@ test "a chunk set holds what was added and not what was removed" {
     }
 }
 
-/// The ground bots walk on in `wander`, one for the swarm, as every bot walks the same world: for
-/// each chunk any of them was sent, the height a player stands at on top of each column, from
-/// the heightmaps leading the chunk's packet. Servers send chunks before or after the spawn and
-/// the player's position, so the chunks are kept by where they are, whichever comes first. A
-/// chunk is added under a lock and never changes after, its key published once its heights
-/// are, so bots read without the lock.
+/// The ground bots walk on in `wander` and place their blocks above, one for the swarm, as every
+/// bot is in the same world: for each chunk any of them was sent, the height a player stands at
+/// on top of each column, from the heightmaps leading the chunk's packet. Servers send chunks
+/// before or after the spawn and the player's position, so the chunks are kept by where they
+/// are, whichever comes first. A chunk is added under a lock and never changes after, its key
+/// published once its heights are, so bots read without the lock. It also holds the cells bots
+/// place their blocks in, each claimed for one bot while it waits to see its block.
 pub const Ground = struct {
-    /// More chunks than the views of bots around spawn hold together.
-    const capacity = 2048;
+    /// More chunks than the views of bots around spawn hold together, and as many again as
+    /// explorers cross. Past it a chunk's ground is not known, and no block is placed over it.
+    const capacity = 16384;
     /// The bottom of the overworld, which every terrain is, that heights count up from.
     const bottom = -64;
     /// No chunk's key, as no chunk is that far out.
     const empty = key(std.math.minInt(i32), std.math.minInt(i32));
+    const mark_slots = 1 << 16;
+    /// No cell's key, as no cell is that high.
+    const no_mark: u64 = @bitCast(blockPosition(.{ 0, 2047, 0 }));
     keys: [capacity]std.atomic.Value(u64) = @splat(.init(empty)),
     heights: [capacity][256]i16 = undefined,
     count: usize = 0,
     lock: std.atomic.Mutex = .unlocked,
+    /// The cells claimed for bots' blocks, each in its slot, as many slots again as bots and more.
+    marks: [mark_slots]std.atomic.Value(u64) = @splat(.init(no_mark)),
 
     fn key(x: i32, z: i32) u64 {
         return @as(u64, @as(u32, @bitCast(x))) << 32 | @as(u32, @bitCast(z));
@@ -210,7 +217,49 @@ pub const Ground = struct {
         self.keys[index].store(value, .release);
         self.count += 1;
     }
+
+    /// Claims the cell for a bot's block unless another bot's block is in it, over it or under
+    /// it: a bot takes a block one over its cell for its own, as where it clicked was taken. Cells
+    /// share a claim by its slot, where one cell keeps another from being claimed, which costs a
+    /// cell a bot could have used, never a block it takes for its own.
+    pub fn claim(self: *Ground, cell: [3]i32) bool {
+        for ([_]i32{ -1, 1 }) |dy| {
+            const near: [3]i32 = .{ cell[0], cell[1] + dy, cell[2] };
+            if (self.marks[markSlot(near)].load(.acquire) == markKey(near)) return false;
+        }
+        return self.marks[markSlot(cell)].cmpxchgStrong(no_mark, markKey(cell), .acq_rel, .acquire) == null;
+    }
+
+    /// Frees a cell claimed for a bot's block.
+    pub fn release(self: *Ground, cell: [3]i32) void {
+        assert(self.marks[markSlot(cell)].load(.monotonic) == markKey(cell));
+        self.marks[markSlot(cell)].store(no_mark, .release);
+    }
+
+    fn markKey(cell: [3]i32) u64 {
+        return @bitCast(blockPosition(cell));
+    }
+
+    fn markSlot(cell: [3]i32) usize {
+        return @intCast(std.hash.int(markKey(cell)) & (mark_slots - 1));
+    }
 };
+
+test "a cell is claimed for one bot's block, and none next to it over or under" {
+    const ground = try std.testing.allocator.create(Ground);
+    defer std.testing.allocator.destroy(ground);
+    ground.* = .{};
+    try std.testing.expect(ground.claim(.{ 3, 70, -2 }));
+    try std.testing.expect(!ground.claim(.{ 3, 70, -2 }));
+    try std.testing.expect(!ground.claim(.{ 3, 71, -2 }));
+    try std.testing.expect(!ground.claim(.{ 3, 69, -2 }));
+    try std.testing.expect(ground.claim(.{ 3, 72, -2 }));
+    try std.testing.expect(ground.claim(.{ 4, 70, -2 }));
+    ground.release(.{ 3, 70, -2 });
+    try std.testing.expect(!ground.claim(.{ 3, 71, -2 }));
+    ground.release(.{ 3, 72, -2 });
+    try std.testing.expect(ground.claim(.{ 3, 71, -2 }));
+}
 
 test "the ground reads a chunk's heightmap" {
     // Heights of 9 bits, 7 to a long, the column's index as its height above the bottom.
@@ -310,6 +359,28 @@ pub const Counter = enum {
 
 /// How long an action waits to be seen before it counts as taking that long and the next is sent.
 const mark_patience_ns = 5 * std.time.ns_per_s;
+
+/// The cells around a bot it may place its block in, from three to five blocks over its feet and
+/// up to three across, in the order bots take them by their index: over its own box, and over the
+/// box of a player beside it standing a block higher, which a block may not be placed in.
+const mark_cells = cells: {
+    var cells: [7 * 7 * 3][3]i32 = undefined;
+    for (&cells, 0..) |*cell, index| {
+        const at: i32 = @intCast(index);
+        cell.* = .{ @mod(at, 7) - 3, 3 + @divFloor(at, 49), @mod(@divFloor(at, 7), 7) - 3 };
+    }
+    break :cells cells;
+};
+
+/// How far from its eyes a player reaches a block's centre, vanilla's block interaction range,
+/// short of the block's edge every server allows.
+const mark_reach = 4.5;
+
+/// A standing player's eyes over its feet.
+const eye_height = 1.62;
+
+/// The top of the overworld every terrain is, past which no block is placed.
+const world_top = 320;
 
 /// Round trips, of pings or of edits, in buckets a quarter of a power of two wide in microseconds,
 /// so any percentile is within about 12% at every scale. Bots record into their own and the swarm adds
@@ -456,7 +527,7 @@ pub const Bot = struct {
     on_ground: bool = true,
     /// Walked into something, which the movement it sends tells the server, as a client does.
     collided: bool = false,
-    /// The ground the bot walks on, the swarm's, and how, in `wander`.
+    /// The ground the bot walks on in `wander` and places its blocks above, the swarm's.
     ground: ?*Ground = null,
     /// When each item the bot was sent came, by entity, in `item-loop`, to time the tracers' laps.
     item_adds: ?*std.AutoHashMapUnmanaged(i32, Added) = null,
@@ -495,6 +566,8 @@ pub const Bot = struct {
     /// The block the bot placed for the action it times, and when, zero once it was seen.
     mark_at: [3]i32 = @splat(0),
     mark_sent_ns: u64 = 0,
+    /// Whether `mark_at` is claimed for its block, until the block is seen or given up on.
+    mark_claimed: bool = false,
     /// When the bot next uses its hand.
     action_due_ns: u64 = 0,
     /// When the bot may start joining, once the swarm admits it.
@@ -592,6 +665,7 @@ pub const Bot = struct {
     /// Its receive and send in the worker's ring complete once the socket is shut down, rather
     /// than hold it open.
     fn close(self: *Bot) void {
+        if (self.mark_sent_ns != 0) self.markDone();
         if (self.fd >= 0) {
             _ = linux.shutdown(self.fd, linux.SHUT.RDWR);
             _ = linux.close(self.fd);
@@ -829,7 +903,8 @@ pub const Bot = struct {
         if (want == .whole or (id == Protocol.play.toClient.packetId(.level_chunk_with_light) and worker.swarm.config.kind == .warp)) return self.readWhole(worker, buffer, from, to);
         // Block changes are read whole while the bench waits to see blocks set.
         if (isBlockChange(id) and self.watchesBlocks(worker)) return self.readWhole(worker, buffer, from, to);
-        // A chunk near spawn in `wander` is read on through its heightmaps, which bots walk on.
+        // A chunk no bot read before is read on through its heightmaps, which bots walk on and
+        // place their blocks above.
         if (id == Protocol.play.toClient.packetId(.level_chunk_with_light) and self.walksOn(reader)) {
             body = if (inflated) try self.peek(worker, buffer, start, to, worker.ground_start[0..@min(worker.ground_start.len, decoded)]) else plain: {
                 const end = @min(to, start + ground_peek);
@@ -1320,28 +1395,66 @@ pub const Bot = struct {
     /// player sees. About once a second, at a random moment rather than on the bot's own tick, as
     /// a player's actions come at any moment of the server's tick: on the bot's tick, which keeps
     /// the same rate as the server's, every action would wait the same. One the server never
-    /// shows counts as taking as long as the bot waited for it.
+    /// shows counts as taking as long as the bot waited for it. Where the bot knows of no cell it
+    /// can place in, or has yet to confirm where it was put, it does nothing that time, which
+    /// counts for nothing.
     pub fn act(self: *Bot, moment: u64) !void {
         self.action_due_ns = moment + std.time.ns_per_s / 2 + self.random.random().uintLessThan(u64, std.time.ns_per_s);
         if (self.mark_sent_ns != 0) {
             if (moment - self.mark_sent_ns < mark_patience_ns) return;
             self.action_latency.record((moment - self.mark_sent_ns) / std.time.ns_per_us);
-            self.mark_sent_ns = 0;
+            self.markDone();
         }
+        // Not while a teleport is still to be confirmed, or before it said its world is loaded, as
+        // servers ignore a player's clicks until then.
+        if (self.unconfirmed != null) return;
+        self.mark_at = self.markCell() orelse return;
         // Held again each time, as the item loop's player drops what it holds.
         try self.hold(item_stone);
-        // A cell of its own above it, by its index, of the 196 within reach from two to five blocks
-        // over its feet: bots that stand together, as at spawn, place their blocks apart.
-        const cell: i32 = @intCast(self.index % 196);
-        self.mark_at = .{
-            @as(i32, @intFromFloat(@floor(self.position[0]))) + @mod(cell, 7) - 3,
-            @as(i32, @intFromFloat(@floor(self.position[1]))) + 2 + @divFloor(cell, 49),
-            @as(i32, @intFromFloat(@floor(self.position[2]))) + @mod(@divFloor(cell, 7), 7) - 3,
-        };
         // Placed on the air it clicks, which a block takes the place of, or on top of it where
         // something is already there.
         try self.useOn(self.mark_at);
         self.mark_sent_ns = now();
+    }
+
+    /// A cell the bot can place a block in from where it stands, claimed for it, the first from
+    /// its own place in the order of `mark_cells`, so bots that stand together, as at spawn, place
+    /// apart: within reach of its eyes, inside the world, above the ground as the heightmaps it
+    /// was sent have it, so air or a plant a block takes the place of, in a chunk it holds, and
+    /// with no other bot's block in it, over it or under it, which it would take for its own. None
+    /// where it holds no such cell.
+    fn markCell(self: *Bot) ?[3]i32 {
+        const ground = self.ground orelse return null;
+        const feet: [3]i32 = .{ @intFromFloat(@floor(self.position[0])), @intFromFloat(@floor(self.position[1])), @intFromFloat(@floor(self.position[2])) };
+        const eyes: [3]f64 = .{ self.position[0], self.position[1] + eye_height, self.position[2] };
+        const first = self.index % mark_cells.len;
+        for (0..mark_cells.len) |step| {
+            const offset = mark_cells[(first + step) % mark_cells.len];
+            const cell: [3]i32 = .{ feet[0] + offset[0], feet[1] + offset[1], feet[2] + offset[2] };
+            if (cell[1] >= world_top) continue;
+            var reach: f64 = 0;
+            for (cell, eyes) |at, from| {
+                const apart = @as(f64, @floatFromInt(at)) + 0.5 - from;
+                reach += apart * apart;
+            }
+            if (reach > mark_reach * mark_reach) continue;
+            // A chunk it does not hold yet comes with the block in it, which the bot does not read.
+            if (!self.loaded.contains(cell[0] >> 4, cell[2] >> 4)) continue;
+            const standing = ground.at(cell[0], cell[2]) orelse continue;
+            if (@as(f64, @floatFromInt(cell[1])) < standing) continue;
+            if (!ground.claim(cell)) continue;
+            self.mark_claimed = true;
+            return cell;
+        }
+        return null;
+    }
+
+    /// Its block seen or given up on: it waits for none, and its cell is free for other bots.
+    fn markDone(self: *Bot) void {
+        self.mark_sent_ns = 0;
+        if (!self.mark_claimed) return;
+        self.mark_claimed = false;
+        self.ground.?.release(self.mark_at);
     }
 
     /// Whether the bot reads block changes whole: while it waits to see its own block, or the
@@ -1355,7 +1468,7 @@ pub const Bot = struct {
         if (self.mark_sent_ns == 0 or state >= Version.Registry.block_state_to_block.len or Version.Registry.block_state_to_block[state] != stone_block) return;
         if (position[0] != self.mark_at[0] or position[2] != self.mark_at[2] or position[1] - self.mark_at[1] > 1 or position[1] < self.mark_at[1]) return;
         self.action_latency.record((now() - self.mark_sent_ns) / std.time.ns_per_us);
-        self.mark_sent_ns = 0;
+        self.markDone();
         try self.breakBlock(position);
     }
 
@@ -1806,31 +1919,48 @@ const Worker = struct {
 
 /// Blocks the bench waits to see set, by what the bots are told: a fill counts as done once a bot
 /// saw each of its corners become its block, which every server tells the players in view. A
-/// corner a later fill covers waits for the later block. An air corner is waited for only where
-/// an earlier fill put a block, as air set on air changes nothing a server sends.
+/// corner a later fill covers waits for the later block. A corner that already holds the block,
+/// as far as the bench knows, counts as seen, as a block set to itself changes nothing a server
+/// sends: air before any fill, or what the batch or the last batch set there.
 pub const Watches = struct {
     /// Fills one build waits for, the largest of the farm, the item loop and the TNT box.
     pub const most_fills: usize = @max(farm.most_fills, items.loop_fills.len, tnt.box_fills);
     const Box = struct { from: [3]i32, to: [3]i32, block: u16 };
-    const Watch = struct { position: [3]i32, block: u16, seen: std.atomic.Value(bool) = .init(false) };
+    const Watch = struct { position: [3]i32, block: u16, corner: bool, seen: std.atomic.Value(bool) = .init(false) };
+    const Known = struct { position: [3]i32, block: u16 };
 
     boxes: [most_fills]Box = undefined,
     box_count: usize = 0,
-    /// Two corners a fill.
-    watches: [2 * most_fills]Watch = undefined,
+    /// Two corners a fill, and the places the last batch's bots saw set that a fill changes.
+    watches: [4 * most_fills]Watch = undefined,
     /// Watches the bots look at, published after each is written.
     count: std.atomic.Value(usize) = .init(0),
     unseen: std.atomic.Value(usize) = .init(0),
+    /// The last batch's corners its bots saw set, and to what: a batch built again over it, as a
+    /// TNT box is each step, sets some of them to what they hold, which changes nothing a server
+    /// sends.
+    known: [2 * most_fills]Known = undefined,
+    known_count: usize = 0,
 
-    /// Starts a batch of fills, forgetting the last.
+    /// Starts a batch of fills, keeping what the last one's bots saw set at its corners.
     pub fn clear(self: *Watches) void {
+        var kept: usize = 0;
+        for (self.watches[0..self.count.load(.acquire)]) |*each| {
+            if (!each.corner or !each.seen.load(.acquire)) continue;
+            self.known[kept] = .{ .position = each.position, .block = each.block };
+            kept += 1;
+        }
+        self.known_count = kept;
         self.count.store(0, .release);
         self.unseen.store(0, .release);
         self.box_count = 0;
     }
 
     /// Waits for a fill of `from` to `to` with `name`, a block or a state of it, after the
-    /// batch's fills before it.
+    /// batch's fills before it: for its corners, and for any place inside it the last batch's
+    /// bots saw set to another block. A corner that already holds the block, as the batch's
+    /// fills before it or the last batch's bots saw, counts as seen, as the server sends nothing
+    /// for it, and an air corner where nothing is known is not watched, as air before any fill.
     pub fn fill(self: *Watches, from: [3]i32, to: [3]i32, name: []const u8) !void {
         const block = try blockNamed(name);
         const air = blockNamed("minecraft:air") catch unreachable;
@@ -1843,16 +1973,37 @@ pub const Watches = struct {
         };
         for ([_][3]i32{ box.from, box.to }) |corner| {
             if (self.watching(corner)) continue;
-            if (block == air and !self.covered(corner)) continue;
-            if (self.count.load(.acquire) == self.watches.len) return error.TooManyWatches;
-            const index = self.count.load(.acquire);
-            self.watches[index] = .{ .position = corner, .block = block };
-            _ = self.unseen.fetchAdd(1, .release);
-            self.count.store(index + 1, .release);
+            // Air where nothing is known is air already, and no watch is needed.
+            const holds = self.expected(corner) orelse if (block == air) continue else air;
+            try self.add(corner, block, true, holds == block);
+        }
+        for (self.known[0..self.known_count]) |known| {
+            if (!inside(box, known.position) or self.watching(known.position)) continue;
+            if ((self.expected(known.position) orelse air) != block) try self.add(known.position, block, false, false);
         }
         if (self.box_count == self.boxes.len) return error.TooManyWatches;
         self.boxes[self.box_count] = box;
         self.box_count += 1;
+    }
+
+    fn add(self: *Watches, position: [3]i32, block: u16, corner: bool, seen: bool) !void {
+        const index = self.count.load(.acquire);
+        if (index == self.watches.len) return error.TooManyWatches;
+        self.watches[index] = .{ .position = position, .block = block, .corner = corner, .seen = .init(seen) };
+        if (!seen) _ = self.unseen.fetchAdd(1, .release);
+        self.count.store(index + 1, .release);
+    }
+
+    /// What a place holds before the fill being added, as far as the bench knows: the last of the
+    /// batch's fills that covers it, else what the last batch's bots saw set there.
+    fn expected(self: *const Watches, position: [3]i32) ?u16 {
+        var at = self.box_count;
+        while (at > 0) {
+            at -= 1;
+            if (inside(self.boxes[at], position)) return self.boxes[at].block;
+        }
+        for (self.known[0..self.known_count]) |known| if (std.meta.eql(known.position, position)) return known.block;
+        return null;
     }
 
     pub fn done(self: *const Watches) bool {
@@ -1871,11 +2022,6 @@ pub const Watches = struct {
 
     fn watching(self: *const Watches, position: [3]i32) bool {
         for (self.watches[0..self.count.load(.acquire)]) |*each| if (std.meta.eql(each.position, position)) return true;
-        return false;
-    }
-
-    fn covered(self: *const Watches, position: [3]i32) bool {
-        for (self.boxes[0..self.box_count]) |box| if (inside(box, position)) return true;
         return false;
     }
 
@@ -1911,6 +2057,28 @@ test "a fill is seen by its corners, the later fill's block where it covers one"
     try std.testing.expect(watches.done());
 }
 
+test "a box built again over itself waits for what its fills change, not for what they leave" {
+    var watches: Watches = .{};
+    const obsidian: u32 = @intCast(Version.Registry.blockStateId("minecraft:obsidian").?);
+    const water: u32 = @intCast(Version.Registry.blockStateId("minecraft:water[level=0]").?);
+    for (0..2) |_| {
+        watches.clear();
+        try watches.fill(.{ 0, 0, 0 }, .{ 10, 10, 10 }, "minecraft:obsidian");
+        // The walls hold obsidian already the second time, but the water inside becomes it.
+        try std.testing.expect(!watches.done());
+        watches.saw(.{ 0, 0, 0 }, obsidian);
+        watches.saw(.{ 10, 10, 10 }, obsidian);
+        watches.saw(.{ 1, 1, 1 }, obsidian);
+        watches.saw(.{ 9, 9, 9 }, obsidian);
+        try std.testing.expect(watches.done());
+        try watches.fill(.{ 1, 1, 1 }, .{ 9, 9, 9 }, "minecraft:water");
+        try std.testing.expect(!watches.done());
+        watches.saw(.{ 1, 1, 1 }, water);
+        watches.saw(.{ 9, 9, 9 }, water);
+        try std.testing.expect(watches.done());
+    }
+}
+
 pub const Swarm = struct {
     allocator: std.mem.Allocator,
     config: Configuration,
@@ -1925,7 +2093,8 @@ pub const Swarm = struct {
     admitted: usize = 0,
     /// The first of the bots still meant to play: those before it were let go.
     from: usize = 0,
-    /// The ground wandering bots walk on, which they share.
+    /// The ground bots walk on and place their blocks above, which they share: none for the
+    /// warp's, which place none.
     ground: ?*Ground = null,
     /// Blocks the bench waits for the bots to see set.
     watches: Watches = .{},
@@ -1942,7 +2111,7 @@ pub const Swarm = struct {
             .address = .{ .port = std.mem.nativeToBig(u16, config.port), .addr = std.mem.nativeToBig(u32, 0x7f000001) },
             .bots = try allocator.alloc(Bot, bots),
             .workers = try allocator.alloc(Worker, workers),
-            .ground = if (config.kind == .wander) ground: {
+            .ground = if (config.kind != .warp) ground: {
                 const ground = try allocator.create(Ground);
                 ground.* = .{};
                 break :ground ground;
