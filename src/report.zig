@@ -88,6 +88,9 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         \\  cache, are left out, the same for every server.
         \\- **Disk MB** is what the server wrote in the measured window, and **World MB** its world
         \\  on disk afterwards, caches included.
+        \\- **Problems** counts what went wrong in the run. A row with any comes after every row with
+        \\  none, its numbers kept. **incomplete:** marks a run where the server left part of the
+        \\  scenario's work undone, as cane not grown or cows not seen, so its numbers measure less.
         \\
         \\
     );
@@ -311,10 +314,35 @@ fn startupSection(allocator: std.mem.Allocator, io: std.Io, writer: *std.Io.Writ
     try writer.writeByte('\n');
 }
 
-/// How far each server went before breaking a limit: the most it kept up with, and what ended its
-/// run, or that it kept up with every step.
-/// The warp: each server's latest, the fastest first, and those that could not warp or whose
-/// farm did not grow after them.
+/// A run's problems, none in results without them.
+fn problemsOf(run: Object) []const std.json.Value {
+    const value = lookup(run, &.{"problems"}) orelse return &.{};
+    return if (value == .array) value.array.items else &.{};
+}
+
+/// Whether a problem says the server left part of the scenario's work undone: a farm that did not
+/// grow, cows, items or players not seen, a view, a spot or a first chunk not reached, edits not
+/// shown. Its number then measures less work than the others', which ranks it after them.
+fn undone(problem: []const u8) bool {
+    const markers = [_][]const u8{ "cane grew three tall", "the player saw ", "other players", "reached its spot", "full view", "held its view", "first chunk within", "while exploring", "edits acknowledged", "saw no block change" };
+    for (markers) |marker| if (std.mem.indexOf(u8, problem, marker) != null) return true;
+    return false;
+}
+
+/// Whether some problem of the run says it left the scenario's work undone.
+fn incomplete(run: Object) bool {
+    for (problemsOf(run)) |problem| if (problem == .string and undone(problem.string)) return true;
+    return false;
+}
+
+/// Whether `a` ranks before `b` by problems alone: a run with none before every run with some,
+/// the same for every server, whatever its number, which stays in its row.
+fn fewerProblems(a: Object, b: Object) bool {
+    return problemsOf(a).len == 0 and problemsOf(b).len != 0;
+}
+
+/// The warp: each server's latest, those with no problem first, then the fastest first, and those
+/// that could not warp or whose farm did not grow after them.
 fn warpTable(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Object, terrain: server_module.Terrain) !void {
     try writer.writeAll(
         \\| Server | Ticks/s | ms/tick | CPU ms/tick | Seconds | Peak RSS MB | Cane grown | Cows seen | Problems |
@@ -336,6 +364,7 @@ fn warpTable(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const
             return if (ms == 0) std.math.inf(f64) else ms;
         }
         fn faster(_: void, a: Object, b: Object) bool {
+            if (fewerProblems(a, b) or fewerProblems(b, a)) return fewerProblems(a, b);
             return key(a) < key(b);
         }
     };
@@ -343,8 +372,9 @@ fn warpTable(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const
     for (order.items) |run| {
         const ms = number(run, &.{ "warp", "ms_per_tick" });
         const name = if (repeated.len > 1) try std.fmt.allocPrint(allocator, "{s} #{d}", .{ text(run, &.{"server"}), repeatOf(run) }) else text(run, &.{"server"});
-        const problems = if (lookup(run, &.{"problems"})) |value| value.array.items else &.{};
+        const problems = problemsOf(run);
         var listed: std.ArrayList(u8) = .empty;
+        if (incomplete(run)) try listed.appendSlice(allocator, "incomplete: ");
         for (problems, 0..) |problem, index| {
             if (index != 0) try listed.appendSlice(allocator, "; ");
             try listed.appendSlice(allocator, problem.string);
@@ -431,10 +461,27 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
         \\|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
         \\
     );
-    var problems: usize = 0;
+    // Each server's rows in their order, those with no problem first.
+    const Row = struct {
+        server: server_module.Kind,
+        repeat: u32,
+        run: Object,
+        fn before(_: void, a: @This(), b: @This()) bool {
+            return fewerProblems(a.run, b.run);
+        }
+    };
+    var rows: std.ArrayList(Row) = .empty;
     for (std.enums.values(server_module.Kind)) |server| for (repeated) |repeat| {
         const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
-        const count = if (run.get("problems")) |value| value.array.items.len else 0;
+        try rows.append(allocator, .{ .server = server, .repeat = repeat, .run = run });
+    };
+    std.mem.sort(Row, rows.items, {}, Row.before);
+    var problems: usize = 0;
+    for (rows.items) |row| {
+        const server = row.server;
+        const repeat = row.repeat;
+        const run = row.run;
+        const count = problemsOf(run).len;
         problems += count;
         // Per player, over the run until this step was measured.
         const present = @max(1, number(run, &.{"players"}));
@@ -467,13 +514,14 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
         // A server with no one thread its ticks run on has no crosscheck.
         if (lookup(run, &.{ "window", "tick_thread_cpu_ms_per_tick" }) == null or lookup(run, &.{ "window", "tick_thread_cpu_ms_per_tick" }).? == .null) try writer.writeAll("n/a | ") else try writer.print("{d:.2} | ", .{number(run, &.{ "window", "tick_thread_cpu_ms_per_tick" })});
         if (number(run, &.{ "window", "actions" }) > 0) try writer.print("{d:.1} | ", .{number(run, &.{ "window", "action_p99_ms" })}) else try writer.writeAll("n/a | ");
-        try writer.print("{d:.0} | {d:.1} | {d:.1} | {d} |\n", .{
+        try writer.print("{d:.0} | {d:.1} | {d:.1} | {s}{d} |\n", .{
             number(run, &.{"peak_rss_mb"}),
             number(run, &.{ "window", "disk_write_mb" }),
             number(run, &.{"world_mb"}),
+            if (incomplete(run)) "incomplete: " else "",
             count,
         });
-    };
+    }
     try writer.writeByte('\n');
     // A join burst's own timings, from the moment its players all connected, each the median of
     // the step's bursts.
@@ -483,10 +531,10 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
             \\|---|---:|---:|---:|---:|---:|---:|
             \\
         );
-        for (std.enums.values(server_module.Kind)) |server| for (repeated) |repeat| {
-            const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
+        for (rows.items) |row| {
+            const run = row.run;
             try writer.print("| {s} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d:.2} |\n", .{
-                try rowName(allocator, server, terrain, repeat, repeated.len > 1),
+                try rowName(allocator, row.server, terrain, row.repeat, repeated.len > 1),
                 number(run, &.{ "burst", "first_chunk", "p50_s" }),
                 number(run, &.{ "burst", "first_chunk", "p95_s" }),
                 number(run, &.{ "burst", "first_chunk", "p100_s" }),
@@ -494,20 +542,19 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
                 number(run, &.{ "burst", "view", "p95_s" }),
                 number(run, &.{ "burst", "view", "p100_s" }),
             });
-        };
+        }
         try writer.writeByte('\n');
     }
     if (problems == 0) return;
     // Each server's problems folded away under their count, as a run with many bots can list
     // one for each.
-    for (std.enums.values(server_module.Kind)) |server| for (repeated) |repeat| {
-        const run = latest(runs, server, terrain, kind, players, repeat) orelse continue;
-        const list = run.get("problems") orelse continue;
-        if (list.array.items.len == 0) continue;
-        try writer.print("<details><summary>{s}: {d} {s}</summary>\n\n", .{ try rowName(allocator, server, terrain, repeat, repeated.len > 1), list.array.items.len, if (list.array.items.len == 1) "problem" else "problems" });
-        for (list.array.items) |problem| try writer.print("- {s}\n", .{problem.string});
+    for (rows.items) |row| {
+        const list = problemsOf(row.run);
+        if (list.len == 0) continue;
+        try writer.print("<details><summary>{s}: {d} {s}</summary>\n\n", .{ try rowName(allocator, row.server, terrain, row.repeat, repeated.len > 1), list.len, if (list.len == 1) "problem" else "problems" });
+        for (list) |problem| try writer.print("- {s}\n", .{problem.string});
         try writer.writeAll("\n</details>\n\n");
-    };
+    }
 }
 
 fn matches(run: Object, terrain: server_module.Terrain, kind: scenario.Kind) bool {
@@ -668,4 +715,43 @@ test "the contents link every section, before the first, as GitHub anchors them"
         \\## Servers
         \\
     , report);
+}
+
+test "a run with a problem ranks after every run without one, its number kept, and incomplete is marked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const lines = [_][]const u8{
+        \\{"server":"lightning-rod","terrain":"flat","scenario":"warp","warp":{"ms_per_tick":0.2},"problems":[]}
+        ,
+        \\{"server":"pumpkin","terrain":"flat","scenario":"warp","warp":{"ms_per_tick":0.1},"problems":["0 of 5146 cane grew three tall, 5146 short"]}
+        ,
+        \\{"server":"soulshale","terrain":"flat","scenario":"warp","warp":{"ms_per_tick":0.05},"problems":["the server did not stop in time and was killed"]}
+        ,
+        \\{"server":"vanilla","terrain":"flat","scenario":"wander","players":4,"problems":["the player saw 3 of 4 other players"]}
+        ,
+        \\{"server":"lightning-rod","terrain":"flat","scenario":"wander","players":4,"problems":[]}
+        ,
+    };
+    var runs: [lines.len]Object = undefined;
+    for (&runs, lines) |*run, line| run.* = (try std.json.parseFromSliceLeaky(std.json.Value, allocator, line, .{})).object;
+
+    var warp: std.Io.Writer.Allocating = .init(allocator);
+    try warpTable(allocator, &warp.writer, &runs, .flat);
+    const warp_rows = warp.written();
+    const lightning_rod = std.mem.indexOf(u8, warp_rows, "| lightning-rod | 5000 |").?;
+    const soulshale = std.mem.indexOf(u8, warp_rows, "| soulshale | 20000 |").?;
+    const pumpkin = std.mem.indexOf(u8, warp_rows, "| pumpkin | 10000 |").?;
+    try std.testing.expect(lightning_rod < soulshale and soulshale < pumpkin);
+    try std.testing.expect(std.mem.indexOf(u8, warp_rows, "| incomplete: 0 of 5146 cane grew three tall, 5146 short |\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, warp_rows, "| the server did not stop in time and was killed |\n") != null);
+
+    var steps: std.Io.Writer.Allocating = .init(allocator);
+    try table(allocator, &steps.writer, &runs, .flat, .wander, 4);
+    const step_rows = steps.written();
+    const kept = std.mem.indexOf(u8, step_rows, "| lightning-rod |").?;
+    const short = std.mem.indexOf(u8, step_rows, "| vanilla |").?;
+    try std.testing.expect(kept < short);
+    try std.testing.expect(std.mem.indexOf(u8, step_rows, "| incomplete: 1 |\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, step_rows, "| 0 |\n") != null);
 }
