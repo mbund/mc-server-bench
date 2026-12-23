@@ -113,6 +113,18 @@ pub const Kind = enum {
         return if (kind.moves()) counters.get(.placed_view_ns) != 0 else counters.get(.viewed_ns) != 0;
     }
 
+    /// Whether bot `index` places blocks. The warp's player watches the farm built and timed,
+    /// which its blocks would change. A join burst's players act only in the one that stays, the
+    /// first, so every server is given the same actions however long its bursts take, and a crowd
+    /// stood on one block does not run out of cells to place in.
+    pub fn acts(kind: Kind, index: usize) bool {
+        return switch (kind) {
+            .warp => false,
+            .@"join-burst" => index == 0,
+            else => true,
+        };
+    }
+
     pub fn travels(kind: Kind) bool {
         return kind != .explore and !kind.summons() and kind != .warp and kind != .@"join-burst";
     }

@@ -357,8 +357,22 @@ pub const Counter = enum {
     arrived_ns,
 };
 
-/// How long an action waits to be seen before it counts as taking that long and the next is sent.
+/// How long a placed block waits to be seen before it counts as taking that long and its cell is
+/// given up.
 const mark_patience_ns = 5 * std.time.ns_per_s;
+
+/// The gap between a bot's actions: at least the first, and up to the second more, at random from
+/// the bot's seed, so about one a second.
+const action_gap_ns = std.time.ns_per_s / 2;
+const action_jitter_ns = std.time.ns_per_s;
+
+/// The most blocks a bot waits to see at once: each waits no longer than the patience, and the bot
+/// places one an action gap after the last at the soonest, with one more for the block it places
+/// as it gives up the oldest, and one for the clock read after its turn began.
+const mark_outstanding = mark_patience_ns / action_gap_ns + 2;
+
+/// A block the bot placed, and when it sent the click.
+const Mark = struct { at: [3]i32, sent_ns: u64 };
 
 /// The cells around a bot it may place its block in, from three to five blocks over its feet and
 /// up to three across, in the order bots take them by their index: over its own box, and over the
@@ -575,11 +589,10 @@ pub const Bot = struct {
     /// this is the wait for a tick, the tick and what the server is still sending, the delay
     /// players feel, the same on every server.
     action_latency: Latency = .{},
-    /// The block the bot placed for the action it times, and when, zero once it was seen.
-    mark_at: [3]i32 = @splat(0),
-    mark_sent_ns: u64 = 0,
-    /// Whether `mark_at` is claimed for its block, until the block is seen or given up on.
-    mark_claimed: bool = false,
+    /// The blocks the bot placed that it has yet to see, each with its cell claimed until it is
+    /// seen or given up on, the first `mark_count`.
+    marks: [mark_outstanding]Mark = undefined,
+    mark_count: u8 = 0,
     /// Where the server was last told the bot is, which other bots keep their blocks out of, as
     /// a server refuses a block placed where a player stands. Read from other bots' threads, and
     /// nowhere until it was told.
@@ -684,7 +697,7 @@ pub const Bot = struct {
     /// Its receive and send in the worker's ring complete once the socket is shut down, rather
     /// than hold it open.
     fn close(self: *Bot) void {
-        if (self.mark_sent_ns != 0) self.markDone();
+        while (self.mark_count > 0) self.markDone(self.mark_count - 1);
         if (self.fd >= 0) {
             _ = linux.shutdown(self.fd, linux.SHUT.RDWR);
             _ = linux.close(self.fd);
@@ -1420,27 +1433,35 @@ pub const Bot = struct {
     /// and breaks it again once it is told, so every scenario times a change to the world each
     /// player sees. About once a second, at a random moment rather than on the bot's own tick, as
     /// a player's actions come at any moment of the server's tick: on the bot's tick, which keeps
-    /// the same rate as the server's, every action would wait the same. One the server never
-    /// shows counts as taking as long as the bot waited for it. Where the bot knows of no cell it
-    /// can place in, or has yet to confirm where it was put, it does nothing that time, which
-    /// counts for nothing.
+    /// the same rate as the server's, every action would wait the same. The bot keeps its
+    /// schedule whether or not it has seen its last blocks, so every server is given the same
+    /// actions however fast it shows them. A block not shown within the patience counts as
+    /// taking the patience. Where the bot knows of no cell it can place in, or has yet to confirm
+    /// where it was put, it does nothing that time, which counts for nothing.
     pub fn act(self: *Bot, moment: u64, bots: []const Bot) !void {
-        self.action_due_ns = moment + std.time.ns_per_s / 2 + self.random.random().uintLessThan(u64, std.time.ns_per_s);
-        if (self.mark_sent_ns != 0) {
-            if (moment - self.mark_sent_ns < mark_patience_ns) return;
-            self.action_latency.record((moment - self.mark_sent_ns) / std.time.ns_per_us);
-            self.markDone();
+        self.action_due_ns = moment + action_gap_ns + self.random.random().uintLessThan(u64, action_jitter_ns);
+        var index: usize = 0;
+        while (index < self.mark_count) {
+            if (moment - self.marks[index].sent_ns < mark_patience_ns) {
+                index += 1;
+                continue;
+            }
+            self.action_latency.record(mark_patience_ns / std.time.ns_per_us);
+            self.markDone(index);
         }
         // Not while a teleport is still to be confirmed, or before it said its world is loaded, as
         // servers ignore a player's clicks until then.
         if (self.unconfirmed != null) return;
-        self.mark_at = self.markCell(bots) orelse return;
+        const cell = self.markCell(bots) orelse return;
+        assert(self.mark_count < self.marks.len);
+        self.marks[self.mark_count] = .{ .at = cell, .sent_ns = moment };
+        self.mark_count += 1;
         // Held again each time, as the item loop's player drops what it holds.
         try self.hold(item_stone);
         // Placed on the air it clicks, which a block takes the place of, or on top of it where
         // something is already there.
-        try self.useOn(self.mark_at);
-        self.mark_sent_ns = now();
+        try self.useOn(cell);
+        self.marks[self.mark_count - 1].sent_ns = now();
     }
 
     /// A cell the bot can place a block in from where it stands, claimed for it, the first from
@@ -1497,33 +1518,37 @@ pub const Bot = struct {
                 if (touches) continue :cells;
             }
             if (!ground.claim(cell)) continue;
-            self.mark_claimed = true;
             return cell;
         }
         return null;
     }
 
-    /// Its block seen or given up on: it waits for none, and its cell is free for other bots.
-    fn markDone(self: *Bot) void {
-        self.mark_sent_ns = 0;
-        if (!self.mark_claimed) return;
-        self.mark_claimed = false;
-        self.ground.?.release(self.mark_at);
+    /// One of its blocks seen or given up on: it waits for it no more, and its cell is free for
+    /// other bots.
+    fn markDone(self: *Bot, index: usize) void {
+        assert(index < self.mark_count);
+        self.ground.?.release(self.marks[index].at);
+        self.mark_count -= 1;
+        self.marks[index] = self.marks[self.mark_count];
     }
 
-    /// Whether the bot reads block changes whole: while it waits to see its own block, or the
+    /// Whether the bot reads block changes whole: while it waits to see its own blocks, or the
     /// bench waits to see blocks set.
     fn watchesBlocks(self: *const Bot, worker: *const Worker) bool {
-        return self.mark_sent_ns != 0 or !worker.swarm.watches.done();
+        return self.mark_count != 0 or !worker.swarm.watches.done();
     }
 
-    /// What the bot was told of a block, which may be the one it placed.
+    /// What the bot was told of a block, which may be one it placed, on the air it clicked or on
+    /// top of what was there. Seen past the patience it counts as the patience, as it would have
+    /// had the bot given up on it first.
     fn sawBlock(self: *Bot, position: [3]i32, state: u32) !void {
-        if (self.mark_sent_ns == 0 or state >= Version.Registry.block_state_to_block.len or Version.Registry.block_state_to_block[state] != stone_block) return;
-        if (position[0] != self.mark_at[0] or position[2] != self.mark_at[2] or position[1] - self.mark_at[1] > 1 or position[1] < self.mark_at[1]) return;
-        self.action_latency.record((now() - self.mark_sent_ns) / std.time.ns_per_us);
-        self.markDone();
-        try self.breakBlock(position);
+        if (state >= Version.Registry.block_state_to_block.len or Version.Registry.block_state_to_block[state] != stone_block) return;
+        for (self.marks[0..self.mark_count], 0..) |mark, index| {
+            if (position[0] != mark.at[0] or position[2] != mark.at[2] or position[1] - mark.at[1] > 1 or position[1] < mark.at[1]) continue;
+            self.action_latency.record(@min(now() - mark.sent_ns, mark_patience_ns) / std.time.ns_per_us);
+            self.markDone(index);
+            return self.breakBlock(position);
+        }
     }
 
     /// Tells the watches and the bot itself what a block update or a section's block updates set.
@@ -1782,11 +1807,9 @@ const Worker = struct {
 
             // Most passes are for one bot's action, or for what a few received. Only those that
             // read or tick look at every bot.
-            // The warp's player acts on nothing: it watches the farm built and timed, which its
-            // blocks would change.
             const every = reading or ticking;
             if (every) for (swarm.bots[self.first..self.last], self.due) |*bot, *due| {
-                due.* = if (bot.phase.load(.monotonic) == .play and bot.spawned and swarm.config.kind != .warp) bot.action_due_ns else std.math.maxInt(u64);
+                due.* = if (bot.phase.load(.monotonic) == .play and bot.spawned and swarm.config.kind.acts(bot.index)) bot.action_due_ns else std.math.maxInt(u64);
             };
             var next_action: u64 = std.math.maxInt(u64);
             for (self.due) |due| next_action = @min(next_action, due);
