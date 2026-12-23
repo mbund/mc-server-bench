@@ -594,10 +594,13 @@ pub const Bot = struct {
     setup: Traffic = .{},
     play: [256]Traffic = @splat(.{}),
 
-    /// Where scenarios lay their spots out from: the world's spawn every bot shares, or where the
-    /// bot was put if the server never said.
+    /// Where scenarios lay their spots out from: the middle of the origin's column, which every
+    /// world was pregenerated around, the same on every server. Not the spawn a server reports,
+    /// which servers pick apart on the same world, as Lightning Rod puts it at the origin where
+    /// vanilla searched out another. Its height is the spawn's, or where the bot was put if the
+    /// server never said.
     pub fn home(self: *const Bot) [3]f64 {
-        return self.spawn orelse self.origin;
+        return .{ 0.5, (self.spawn orelse self.origin)[1], 0.5 };
     }
 
     pub fn label(self: *const Bot) []const u8 {

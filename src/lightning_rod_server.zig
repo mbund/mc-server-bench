@@ -91,6 +91,7 @@ const Console = struct {
         tnt: *vanilla.Tnt,
         domains: *Domains,
         worlds: *vanilla.VanillaWorlds,
+        spawn: *vanilla.Spawn,
         tick_rate: *lightning_rod.TickRate,
         metrics: *lightning_rod.metrics.Registry,
     };
@@ -226,11 +227,16 @@ const Console = struct {
             } else if (std.mem.eql(u8, sub, "sprint")) {
                 self.deps.tick_rate.sprint(try std.fmt.parseInt(u64, words.next() orelse return error.InvalidCommand, 10));
             } else return error.InvalidCommand;
-        } else if (!std.mem.eql(u8, verb, "gamerule")) {
+        } else if (std.mem.eql(u8, verb, "gamerule")) {
             // Its game rules are vanilla's defaults but for what the bench sets on the others,
-            // which it has none of: no mob spawns on its own, no respawn radius, no locator bar.
-            return error.UnknownCommand;
-        }
+            // most of which it has none of: no mob spawns on its own and no locator bar. Its
+            // respawn radius, how far from spawn a player joins, is its spawn's.
+            if (std.mem.eql(u8, words.next() orelse return error.InvalidCommand, "respawn_radius")) {
+                var definition = try self.deps.spawn.get(world);
+                definition.radius = try std.fmt.parseInt(i32, words.next() orelse return error.InvalidCommand, 10);
+                try self.deps.spawn.set(world, definition);
+            }
+        } else return error.UnknownCommand;
         return true;
     }
 

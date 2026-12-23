@@ -269,8 +269,8 @@ pub const Server = struct {
 
     /// Settings only a console sets, sent once the server is ready and before anyone joins, the
     /// same lines to every server. A server without a rule takes none of it: Lightning Rod and
-    /// SteelMC have no natural spawning, no spawn radius and no locator bar, and Pumpkin no
-    /// locator bar.
+    /// SteelMC have no natural spawning and no locator bar, SteelMC no spawn radius, and Pumpkin
+    /// no locator bar.
     pub fn configure(self: *Server) !void {
         // No natural spawning, so mobs come only from scenarios.
         try self.console("gamerule spawn_mobs false");

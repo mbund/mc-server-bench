@@ -20,7 +20,7 @@ pub const travel_speed = 0.5;
 const cruise_altitude = 300;
 /// Blocks between neighbouring spots in `spread`: wider than a view, so views do not overlap.
 const spread_spacing = 2 * (view_distance + 1) * 16;
-/// How far wandering bots stray from spawn.
+/// How far wandering bots stray from the origin.
 const wander_radius = 24;
 /// Blocks between the spots of building bots.
 const build_spacing = 4;
@@ -29,16 +29,16 @@ const spot_spacing = 2;
 const golden_angle = std.math.pi * (3 - @sqrt(5.0));
 
 pub const Kind = enum {
-    /// Everyone hovers still above spawn, at a spot of their own.
+    /// Everyone hovers still above the origin, at a spot of their own.
     idle,
-    /// Everyone is moved to a spot of their own on the ground near spawn, then walks about
+    /// Everyone is moved to a spot of their own on the ground near the origin, then walks about
     /// as BotMark's bots do, in sight of the others.
     wander,
     /// Everyone flies to a spot of their own, far from the others, and stays there.
     spread,
     /// Everyone flies back and forth across the pregenerated flat world, never stopping.
     explore,
-    /// Everyone places and breaks blocks at a spot of their own near spawn.
+    /// Everyone places and breaks blocks at a spot of their own near the origin.
     build,
     /// One player stands at spawn among cows the server summons on a square field around them.
     cows,
@@ -86,8 +86,8 @@ pub const Kind = enum {
     }
 
     /// The most a scenario has room for on a terrain, where a ramp that keeps up ends. Players near
-    /// spawn stay in sight of each other up to 2048, spread over a square whose corners are 128
-    /// blocks apart, and the spread and field scenarios end where their worlds do.
+    /// the origin stay in sight of each other up to 2048, spread over a square whose corners are
+    /// 128 blocks apart, and the spread and field scenarios end where their worlds do.
     pub fn room(kind: Kind, terrain: @import("server.zig").Terrain) usize {
         return switch (kind) {
             .spread => terrain.spreadRoom(),
@@ -119,11 +119,11 @@ pub const Kind = enum {
 
     pub fn description(kind: Kind) []const u8 {
         return switch (kind) {
-            .idle => "Everyone is moved to a spot of their own above spawn, two blocks from the next, and hovers there.",
-            .wander => "Everyone is moved to a spot of their own on the ground near spawn, then gets about as Pumpkin's BotMark has its bots do: walking a few blocks at a time on the terrain in random directions, jumping, looking around, swinging an arm now and then and chatting every 8 to 12 seconds, within 24 blocks of spawn, in sight of each other.",
+            .idle => "Everyone is moved to a spot of their own above the origin, two blocks from the next, and hovers there.",
+            .wander => "Everyone is moved to a spot of their own on the ground near the origin, then gets about as Pumpkin's BotMark has its bots do: walking a few blocks at a time on the terrain in random directions, jumping, looking around, swinging an arm now and then and chatting every 8 to 12 seconds, within 24 blocks of the origin, in sight of each other.",
             .spread => "Everyone is moved to a spot of their own, far enough apart that views never overlap, and hovers there.",
             .explore => "Everyone flies back and forth across the pregenerated world at 20 blocks a second, so servers load and send terrain from disk.",
-            .build => "Everyone places or breaks a block every tick at a spot of their own near spawn.",
+            .build => "Everyone places or breaks a block every tick at a spot of their own near the origin.",
             .cows => "One player stands at spawn while cows are summoned touching on a square spiral around them, more each step, all in view and ticking.",
             .warp => "122,880 ticks back to back with no one online, like `/tick sprint`, over a sugar cane farm with 128 cows. A player then joins to check every cane grew.",
             .items => "One player stands at spawn while items are summoned lying on the ground around them, a third of a block apart in nine kinds, none within a block of another of its kind, more each step, all within 32 blocks of them, as far as Paper sends items. Past 34,888 they lie between those already there, in kinds of their own.",
@@ -256,15 +256,15 @@ fn loop(bot: *Bot) !void {
     try still(bot);
 }
 
-/// The bot's own spot above spawn, where idle bots hover.
+/// The bot's own spot above the origin, where idle bots hover.
 fn spot(bot: *const Bot) [3]f64 {
     var at = config.spotPosition(bot.index, bot.home(), spot_spacing);
     at[1] = cruise_altitude;
     return at;
 }
 
-/// The bot's own spot near spawn on the ground, where wandering bots set out from, once it knows
-/// the ground there, which the chunks around spawn it is sent as it joins show.
+/// The bot's own spot near the origin on the ground, where wandering bots set out from, once it
+/// knows the ground there, which the chunks it is sent as it joins show.
 fn groundSpot(bot: *const Bot) ?[3]f64 {
     var at = spot(bot);
     at[1] = groundUnder(bot, at) orelse return null;
@@ -288,7 +288,7 @@ fn idle(bot: *Bot) !void {
 /// looking around as it stands, swinging its arm now and then and saying something in chat every
 /// 150 to 250 ticks. It tells the server only what changed, as BotMark's do. Unlike BotMark's, it
 /// walks on the ground the server sent rather than a level at spawn's height, stopped by what is
-/// higher than it can step onto, and turns back toward spawn from past `wander_radius`.
+/// higher than it can step onto, and turns back toward the origin from past `wander_radius`.
 pub const Walk = struct {
     velocity: [3]f64 = @splat(0),
     walking: bool = false,
@@ -374,7 +374,7 @@ fn steer(bot: *Bot) void {
     }
     if (walk.walk_cooldown == 0) {
         var angle = within(random, -std.math.pi, std.math.pi);
-        // Past the edge, back toward spawn.
+        // Past the edge, back toward the origin.
         const dx = bot.home()[0] - bot.position[0];
         const dz = bot.home()[2] - bot.position[2];
         if (dx * dx + dz * dz > wander_radius * wander_radius) angle = std.math.atan2(-dx, dz);
@@ -509,12 +509,12 @@ fn spread(bot: *Bot, terrain: @import("server.zig").Terrain) !void {
     }
 }
 
-/// Blocks from spawn where an exploring bot turns back, so its view stays inside the flat world
-/// every server pregenerated.
+/// Blocks from the origin where an exploring bot turns back, so its view stays inside the flat
+/// world every server pregenerated.
 const explore_reach: f64 = @floatFromInt((@import("server.zig").Terrain.flat.radius() - view_distance - 1) * 16);
 
-/// Back and forth along a line of its own through spawn, turning where its view would leave the
-/// pregenerated world, so every chunk it reaches is on disk and none is generated.
+/// Back and forth along a line of its own through the origin, turning where its view would leave
+/// the pregenerated world, so every chunk it reaches is on disk and none is generated.
 fn explore(bot: *Bot) !void {
     if (bot.counters.get(.arrived_ns) == 0) {
         _ = try arrive(bot, .{ bot.home()[0], cruise_altitude, bot.home()[2] }, true);
@@ -534,13 +534,13 @@ fn explore(bot: *Bot) !void {
     try bot.move(true);
 }
 
-/// The bot's own spot in `build`, on a square grid around spawn.
+/// The bot's own spot in `build`, on a square grid around the origin.
 pub fn buildTarget(bot: *const Bot, count: usize) [3]f64 {
     const side = std.math.sqrt(count) + 1;
     const column: f64 = @floatFromInt(bot.index % side);
     const row: f64 = @floatFromInt(bot.index / side);
     const half: f64 = @floatFromInt(side / 2);
-    // Laid out from the spawn every bot shares, at the height of the ground the bot stands on.
+    // Laid out from the origin, the same on every server, at the height of the ground the bot stands on.
     return .{
         @floor(bot.home()[0]) + 0.5 + (column - half) * build_spacing,
         bot.origin[1],
