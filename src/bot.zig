@@ -379,6 +379,18 @@ const mark_reach = 4.5;
 /// A standing player's eyes over its feet.
 const eye_height = 1.62;
 
+/// A standing player's box: its height, and half its width either side of its feet.
+const player_height = 1.8;
+const player_half_width = 0.3;
+
+/// How far past its box another player may have moved by the time the server places a bot's
+/// block: the farthest a scenario moves a bot in a tick, which it may have taken before the click.
+const mark_clearance = scenario.travel_speed;
+
+/// The most other players a bot keeps its block clear of, those standing high enough beside it to
+/// reach into its cells: more than ever stand about one, as the cells around it hold fewer boxes.
+const mark_neighbours = 64;
+
 /// The top of the overworld every terrain is, past which no block is placed.
 const world_top = 320;
 
@@ -568,6 +580,10 @@ pub const Bot = struct {
     mark_sent_ns: u64 = 0,
     /// Whether `mark_at` is claimed for its block, until the block is seen or given up on.
     mark_claimed: bool = false,
+    /// Where the server was last told the bot is, which other bots keep their blocks out of, as
+    /// a server refuses a block placed where a player stands. Read from other bots' threads, and
+    /// nowhere until it was told.
+    told: [3]std.atomic.Value(u64) = @splat(.init(@bitCast(std.math.nan(f64)))),
     /// When the bot next uses its hand.
     action_due_ns: u64 = 0,
     /// When the bot may start joining, once the swarm admits it.
@@ -1273,6 +1289,7 @@ pub const Bot = struct {
         packet.int(u32, @bitCast(self.yaw));
         packet.int(u32, @bitCast(self.pitch));
         try self.queue(packet.bytes());
+        self.tell();
     }
 
     /// Confirms the teleport the bot joined with, if it is still to, and says its world is loaded,
@@ -1331,6 +1348,12 @@ pub const Bot = struct {
         }
         packet.int(u8, self.flags());
         try self.queue(packet.bytes());
+        self.tell();
+    }
+
+    /// Keeps where the bot just told the server it is, for other bots to read.
+    fn tell(self: *Bot) void {
+        for (&self.told, self.position) |*axis, at| axis.store(@bitCast(at), .release);
     }
 
     /// Whether the bot is on the ground and walked into something, as its movement says.
@@ -1398,7 +1421,7 @@ pub const Bot = struct {
     /// shows counts as taking as long as the bot waited for it. Where the bot knows of no cell it
     /// can place in, or has yet to confirm where it was put, it does nothing that time, which
     /// counts for nothing.
-    pub fn act(self: *Bot, moment: u64) !void {
+    pub fn act(self: *Bot, moment: u64, bots: []const Bot) !void {
         self.action_due_ns = moment + std.time.ns_per_s / 2 + self.random.random().uintLessThan(u64, std.time.ns_per_s);
         if (self.mark_sent_ns != 0) {
             if (moment - self.mark_sent_ns < mark_patience_ns) return;
@@ -1408,7 +1431,7 @@ pub const Bot = struct {
         // Not while a teleport is still to be confirmed, or before it said its world is loaded, as
         // servers ignore a player's clicks until then.
         if (self.unconfirmed != null) return;
-        self.mark_at = self.markCell() orelse return;
+        self.mark_at = self.markCell(bots) orelse return;
         // Held again each time, as the item loop's player drops what it holds.
         try self.hold(item_stone);
         // Placed on the air it clicks, which a block takes the place of, or on top of it where
@@ -1420,15 +1443,31 @@ pub const Bot = struct {
     /// A cell the bot can place a block in from where it stands, claimed for it, the first from
     /// its own place in the order of `mark_cells`, so bots that stand together, as at spawn, place
     /// apart: within reach of its eyes, inside the world, above the ground as the heightmaps it
-    /// was sent have it, so air or a plant a block takes the place of, in a chunk it holds, and
-    /// with no other bot's block in it, over it or under it, which it would take for its own. None
-    /// where it holds no such cell.
-    fn markCell(self: *Bot) ?[3]i32 {
+    /// was sent have it, so air or a plant a block takes the place of, in a chunk it holds, clear
+    /// of every other player's box, and with no other bot's block in it, over it or under it,
+    /// which it would take for its own. None where it holds no such cell.
+    fn markCell(self: *Bot, bots: []const Bot) ?[3]i32 {
         const ground = self.ground orelse return null;
         const feet: [3]i32 = .{ @intFromFloat(@floor(self.position[0])), @intFromFloat(@floor(self.position[1])), @intFromFloat(@floor(self.position[2])) };
         const eyes: [3]f64 = .{ self.position[0], self.position[1] + eye_height, self.position[2] };
+        // The other players whose boxes reach up into the lowest cells it may place in, as a
+        // player beside it standing two blocks higher does: the same height or a block higher,
+        // none reach. Too many such players about it and it places nothing.
+        var near: [mark_neighbours][3]f64 = undefined;
+        var near_count: usize = 0;
+        const lowest: f64 = @floatFromInt(feet[1] + mark_cells[0][1]);
+        for (bots) |*other| {
+            if (other == self) continue;
+            var at: [3]f64 = undefined;
+            for (&at, &other.told) |*axis, *told| axis.* = @bitCast(told.load(.acquire));
+            if (!(at[1] + player_height + mark_clearance > lowest)) continue;
+            if (@abs(at[0] - eyes[0]) > mark_reach + 1 or @abs(at[2] - eyes[2]) > mark_reach + 1 or @abs(at[1] - eyes[1]) > mark_reach + player_height) continue;
+            if (near_count == near.len) return null;
+            near[near_count] = at;
+            near_count += 1;
+        }
         const first = self.index % mark_cells.len;
-        for (0..mark_cells.len) |step| {
+        cells: for (0..mark_cells.len) |step| {
             const offset = mark_cells[(first + step) % mark_cells.len];
             const cell: [3]i32 = .{ feet[0] + offset[0], feet[1] + offset[1], feet[2] + offset[2] };
             if (cell[1] >= world_top) continue;
@@ -1442,6 +1481,18 @@ pub const Bot = struct {
             if (!self.loaded.contains(cell[0] >> 4, cell[2] >> 4)) continue;
             const standing = ground.at(cell[0], cell[2]) orelse continue;
             if (@as(f64, @floatFromInt(cell[1])) < standing) continue;
+            // Each player's box as it last told the server, grown by as far as it moves before the
+            // server places the block.
+            for (near[0..near_count]) |at| {
+                const low: [3]f64 = .{ at[0] - player_half_width, at[1], at[2] - player_half_width };
+                const high: [3]f64 = .{ at[0] + player_half_width, at[1] + player_height, at[2] + player_half_width };
+                var touches = true;
+                for (cell, low, high) |side, from, to| {
+                    const begin: f64 = @floatFromInt(side);
+                    if (begin >= to + mark_clearance or begin + 1 <= from - mark_clearance) touches = false;
+                }
+                if (touches) continue :cells;
+            }
             if (!ground.claim(cell)) continue;
             self.mark_claimed = true;
             return cell;
@@ -1742,7 +1793,7 @@ const Worker = struct {
                     if (moment >= due.*) {
                         const bot = &swarm.bots[index];
                         if (bot.phase.load(.monotonic) == .play) {
-                            bot.act(moment) catch |err| bot.fail(err, "action failed");
+                            bot.act(moment, swarm.bots) catch |err| bot.fail(err, "action failed");
                             due.* = bot.action_due_ns;
                             self.look(bot);
                         } else due.* = std.math.maxInt(u64);

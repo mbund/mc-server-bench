@@ -13,7 +13,8 @@ const items = @import("items.zig");
 pub const view_distance = config.view_distance;
 /// Blocks per tick of creative flight.
 const flight_speed = 1.0;
-const travel_speed = 0.5;
+/// Blocks per tick a bot walks to its spot, the most a scenario moves a bot on the ground.
+pub const travel_speed = 0.5;
 /// The height flying bots fly at, above every peak vanilla generates, so no terrain is in their
 /// way.
 const cruise_altitude = 300;
