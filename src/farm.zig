@@ -199,7 +199,7 @@ pub fn checkChunk(body: []const u8, isCane: *const fn (u32) bool) !Tally {
 
 /// A paletted container of `count` entries, into `into` when given: a bit count, then one value,
 /// a palette and packed indices into it, or packed values themselves.
-fn readContainer(reader: *Bytes, into: ?[]u32, count: usize) !void {
+pub fn readContainer(reader: *Bytes, into: ?[]u32, count: usize) !void {
     const bits = (try reader.take(1))[0];
     if (bits == 0) {
         const value = try reader.varint();
@@ -227,21 +227,21 @@ fn readContainer(reader: *Bytes, into: ?[]u32, count: usize) !void {
     }
 }
 
-const Bytes = struct {
+pub const Bytes = struct {
     bytes: []const u8,
     at: usize = 0,
 
-    fn take(self: *Bytes, length: usize) ![]const u8 {
+    pub fn take(self: *Bytes, length: usize) ![]const u8 {
         if (self.bytes.len - self.at < length) return error.Truncated;
         defer self.at += length;
         return self.bytes[self.at..][0..length];
     }
 
-    fn int(self: *Bytes, comptime T: type) !T {
+    pub fn int(self: *Bytes, comptime T: type) !T {
         return std.mem.readInt(T, (try self.take(@sizeOf(T)))[0..@sizeOf(T)], .big);
     }
 
-    fn varint(self: *Bytes) !u32 {
+    pub fn varint(self: *Bytes) !u32 {
         var value: u32 = 0;
         for (0..5) |shift| {
             const byte = (try self.take(1))[0];

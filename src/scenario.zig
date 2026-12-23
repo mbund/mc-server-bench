@@ -4,6 +4,7 @@
 const std = @import("std");
 const Bot = @import("bot.zig").Bot;
 const bot_module = @import("bot.zig");
+const Blocks = @import("blocks.zig");
 
 const config = @import("config.zig");
 const tile = @import("tile.zig");
@@ -278,9 +279,15 @@ fn spot(bot: *const Bot) [3]f64 {
 /// The bot's own spot near the origin on the ground, where wandering bots set out from, once it
 /// knows the ground there, which the chunks it is sent as it joins show.
 fn groundSpot(bot: *const Bot) ?[3]f64 {
+    const blocks = blocksOf(bot) orelse return null;
     var at = spot(bot);
-    at[1] = groundUnder(bot, at) orelse return null;
+    at[1] = blocks.spot(at[0], at[2]) orelse return null;
     return at;
+}
+
+fn blocksOf(bot: *const Bot) ?*const Blocks {
+    const ground = bot.ground orelse return null;
+    return ground.blocks;
 }
 
 /// Whether the server can move the bot to where its scenario starts: for a wandering bot, once
@@ -299,8 +306,10 @@ fn idle(bot: *Bot) !void {
 /// between, jumping at random as it goes, turning its head smoothly toward where it walks and
 /// looking around as it stands, swinging its arm now and then and saying something in chat every
 /// 150 to 250 ticks. It tells the server only what changed, as BotMark's do. Unlike BotMark's, it
-/// walks on the ground the server sent rather than a level at spawn's height, stopped by what is
-/// higher than it can step onto, and turns back toward the origin from past `wander_radius`.
+/// walks among the blocks the server sent rather than on a level at spawn's height, moving as a
+/// vanilla client moves so no server puts it back: it steps up what is no higher than a step,
+/// jumps where it walks into more, turns where a jump does not clear it or the drop ahead would
+/// hurt, and turns back toward the origin from past `wander_radius`.
 pub const Walk = struct {
     velocity: [3]f64 = @splat(0),
     walking: bool = false,
@@ -322,14 +331,14 @@ pub const Walk = struct {
     sent_look: [2]f32 = @splat(0),
     sent_ground: bool = false,
     since_sent: u32 = 0,
+    /// Whether it was held back last tick from a drop, or from blocks it was not sent, and turns.
+    blocked: bool = false,
 };
 
 /// BotMark's message.
 const chat_message = "Please do not spam!";
-/// The most a player walks up without jumping.
-const step_height = 0.6;
-/// Half a player's width.
-const player_half_width = 0.3;
+/// The deepest fall a player takes no harm from.
+const safe_fall = 3;
 
 fn wander(bot: *Bot) !void {
     if (bot.counters.get(.arrived_ns) == 0) {
@@ -364,15 +373,21 @@ fn within(random: std.Random, low: f64, high: f64) f64 {
     return low + random.float(f64) * (high - low);
 }
 
-/// Walks on or stands, jumping now and then as it walks.
+/// Walks on or stands, jumping now and then as it walks and where it walks into a block, and
+/// turning away from what a jump did not clear and from drops.
 fn steer(bot: *Bot) void {
     const walk = &bot.walk;
     const random = bot.random.random();
     if (walk.walking) {
+        if (walk.blocked or (bot.collided and !bot.on_ground and walk.velocity[1] < 0)) {
+            const ahead = std.math.atan2(-walk.direction[0], walk.direction[1]);
+            head(bot, ahead + std.math.pi + within(random, -std.math.pi / 2.0, std.math.pi / 2.0));
+            walk.blocked = false;
+        }
         const acceleration: f64 = if (bot.on_ground) 0.08 else 0.02;
         walk.velocity[0] += walk.direction[0] * acceleration;
         walk.velocity[2] += walk.direction[1] * acceleration;
-        if (walk.jump_cooldown == 0 and bot.on_ground and random.float(f64) < 0.04) {
+        if (bot.on_ground and (bot.collided or (walk.jump_cooldown == 0 and random.float(f64) < 0.04))) {
             walk.velocity[1] = 0.42;
             bot.on_ground = false;
             walk.jump_cooldown = between(random, 15, 40);
@@ -390,14 +405,21 @@ fn steer(bot: *Bot) void {
         const dx = bot.home()[0] - bot.position[0];
         const dz = bot.home()[2] - bot.position[2];
         if (dx * dx + dz * dz > wander_radius * wander_radius) angle = std.math.atan2(-dx, dz);
-        walk.direction = .{ -@sin(angle), @cos(angle) };
         walk.walk_ticks = between(random, 20, 60);
         walk.walking = true;
-        walk.turn_from = .{ bot.yaw, bot.pitch };
-        walk.turn_to = .{ @floatCast(std.math.radiansToDegrees(angle)), @floatCast(within(random, -10, 10)) };
-        walk.turned = 0;
+        head(bot, angle);
     } else walk.walk_cooldown -= 1;
     if (walk.jump_cooldown > 0) walk.jump_cooldown -= 1;
+    walk.blocked = false;
+}
+
+/// Sets off walking toward the angle, turning its head there.
+fn head(bot: *Bot, angle: f64) void {
+    const walk = &bot.walk;
+    walk.direction = .{ -@sin(angle), @cos(angle) };
+    walk.turn_from = .{ bot.yaw, bot.pitch };
+    walk.turn_to = .{ @floatCast(std.math.radiansToDegrees(angle)), @floatCast(within(bot.random.random(), -10, 10)) };
+    walk.turned = 0;
 }
 
 /// Turns the head along an S curve over 20 ticks, toward where it walks or, standing, somewhere
@@ -424,48 +446,44 @@ fn turn(bot: *Bot) void {
     bot.pitch = std.math.clamp(walk.turn_from[1] + (walk.turn_to[1] - walk.turn_from[1]) * t, -90, 90);
 }
 
-/// Gravity, friction and the ground, as BotMark has them, the ground the server's.
+/// The move of a tick through the blocks, then gravity and drag, as vanilla's LivingEntity.travel
+/// has them for a player walking on blocks of plain friction. A drop deeper than a fall a player
+/// takes no harm from is not walked or jumped over the edge of.
 fn physics(bot: *Bot) void {
-    const v = &bot.walk.velocity;
-    if (!bot.on_ground) {
-        v[1] = (v[1] - 0.08) * 0.98;
-    } else if (v[1] < 0) v[1] = 0;
+    const walk = &bot.walk;
+    const v = &walk.velocity;
+    const blocks = blocksOf(bot) orelse return;
+    const box = Blocks.Box.player(bot.position);
+    // Blocks it was not sent hold it where it is.
+    var moved = blocks.collide(box, v.*, bot.on_ground) orelse {
+        v.* = @splat(0);
+        walk.blocked = true;
+        return;
+    };
+    if (moved[0] != 0 or moved[2] != 0) {
+        const fall = blocks.drop(box.moved(moved), safe_fall) orelse safe_fall;
+        if (fall >= safe_fall) {
+            moved = blocks.collide(box, .{ 0, v[1], 0 }, bot.on_ground) orelse return;
+            v[0] = 0;
+            v[2] = 0;
+            walk.blocked = true;
+        }
+    }
+    const across = [2]bool{ moved[0] != v[0], moved[2] != v[2] };
+    const vertical = moved[1] != v[1];
+    bot.on_ground = vertical and v[1] < 0;
+    bot.collided = across[0] or across[1];
+    if (across[0]) v[0] = 0;
+    if (across[1]) v[2] = 0;
+    if (vertical) v[1] = 0;
+    for (&bot.position, moved) |*axis, by| axis.* += by;
+    v[1] = (v[1] - 0.08) * 0.98;
     const friction: f64 = if (bot.on_ground) 0.6 * 0.91 else 0.91;
     v[0] *= friction;
     v[2] *= friction;
-    if (@abs(v[0]) < 1e-4) v[0] = 0;
-    if (@abs(v[2]) < 1e-4) v[2] = 0;
-    if (@abs(v[1]) < 1e-4 and bot.on_ground) v[1] = 0;
-    var next: [3]f64 = .{ bot.position[0] + v[0], bot.position[1] + v[1], bot.position[2] + v[2] };
-    // What is higher than it can step onto stops it, as does ground it was not sent.
-    const ahead = groundUnder(bot, next);
-    bot.collided = ahead == null or ahead.? > bot.position[1] + step_height;
-    if (bot.collided) {
-        next[0] = bot.position[0];
-        next[2] = bot.position[2];
-        v[0] = 0;
-        v[2] = 0;
-    }
-    const ground = groundUnder(bot, next) orelse return;
-    if (next[1] <= ground) {
-        next[1] = ground;
-        v[1] = 0;
-        bot.on_ground = true;
-    } else bot.on_ground = false;
-    bot.position = next;
-}
-
-/// The height a player stands at over the columns its feet cover, or null where one was not sent.
-fn groundUnder(bot: *const Bot, at: [3]f64) ?f64 {
-    const ground = bot.ground orelse return null;
-    var highest = -std.math.inf(f64);
-    var x: i32 = @intFromFloat(@floor(at[0] - player_half_width));
-    while (x <= @as(i32, @intFromFloat(@floor(at[0] + player_half_width)))) : (x += 1) {
-        var z: i32 = @intFromFloat(@floor(at[2] - player_half_width));
-        while (z <= @as(i32, @intFromFloat(@floor(at[2] + player_half_width)))) : (z += 1)
-            highest = @max(highest, ground.at(x, z) orelse return null);
-    }
-    return highest;
+    for (v) |*axis| if (@abs(axis.*) < 0.003) {
+        axis.* = 0;
+    };
 }
 
 /// Tells the server what changed since it last heard, or that the bot is still there once a

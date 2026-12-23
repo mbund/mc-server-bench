@@ -11,6 +11,8 @@ const farm = @import("farm.zig");
 const items = @import("items.zig");
 const tnt = @import("tnt.zig");
 const cfb8 = @import("cfb8.zig");
+const inflate = @import("inflate.zig");
+const Blocks = @import("blocks.zig");
 
 pub const Version = protocols.version(@import("config.zig").minecraft);
 const Protocol = Version.Protocol;
@@ -150,6 +152,8 @@ pub const Ground = struct {
     lock: std.atomic.Mutex = .unlocked,
     /// The cells claimed for bots' blocks, each in its slot, as many slots again as bots and more.
     marks: [mark_slots]std.atomic.Value(u64) = @splat(.init(no_mark)),
+    /// The blocks around the origin, which wandering bots collide with.
+    blocks: ?*Blocks = null,
 
     fn key(x: i32, z: i32) u64 {
         return @as(u64, @as(u32, @bitCast(x))) << 32 | @as(u32, @bitCast(z));
@@ -223,11 +227,13 @@ pub const Ground = struct {
     /// share a claim by its slot, where one cell keeps another from being claimed, which costs a
     /// cell a bot could have used, never a block it takes for its own.
     pub fn claim(self: *Ground, cell: [3]i32) bool {
-        for ([_]i32{ -1, 1 }) |dy| {
-            const near: [3]i32 = .{ cell[0], cell[1] + dy, cell[2] };
-            if (self.marks[markSlot(near)].load(.acquire) == markKey(near)) return false;
-        }
+        for ([_]i32{ -1, 1 }) |dy| if (self.claimed(.{ cell[0], cell[1] + dy, cell[2] })) return false;
         return self.marks[markSlot(cell)].cmpxchgStrong(no_mark, markKey(cell), .acq_rel, .acquire) == null;
+    }
+
+    /// Whether the cell is claimed for a bot's block.
+    pub fn claimed(self: *const Ground, cell: [3]i32) bool {
+        return self.marks[markSlot(cell)].load(.acquire) == markKey(cell);
     }
 
     /// Frees a cell claimed for a bot's block.
@@ -373,6 +379,12 @@ const mark_outstanding = mark_patience_ns / action_gap_ns + 2;
 
 /// A block the bot placed, and when it sent the click.
 const Mark = struct { at: [3]i32, sent_ns: u64 };
+
+/// Where a bot last told the server it is, as the bits of its coordinates, NaN until it told any.
+/// The swarm keeps every bot's together, which each bot placing a block reads all of: kept with
+/// the bots instead, each its own cache miss, they were most of what placing cost.
+pub const Told = [3]std.atomic.Value(u64);
+const told_nowhere: Told = @splat(.init(@bitCast(std.math.nan(f64))));
 
 /// The cells around a bot it may place its block in, from three to five blocks over its feet and
 /// up to three across, in the order bots take them by their index: over its own box, and over the
@@ -594,9 +606,9 @@ pub const Bot = struct {
     marks: [mark_outstanding]Mark = undefined,
     mark_count: u8 = 0,
     /// Where the server was last told the bot is, which other bots keep their blocks out of, as
-    /// a server refuses a block placed where a player stands. Read from other bots' threads, and
-    /// nowhere until it was told.
-    told: [3]std.atomic.Value(u64) = @splat(.init(@bitCast(std.math.nan(f64)))),
+    /// a server refuses a block placed where a player stands: the bot's entry in the swarm's
+    /// table, none outside a swarm.
+    told: ?*Told = null,
     /// When the bot next uses its hand.
     action_due_ns: u64 = 0,
     /// When the bot may start joining, once the swarm admits it.
@@ -933,8 +945,11 @@ pub const Bot = struct {
         const id = try reader.varint();
         const want: Want = if (id >= 0 and id < wants.len) wants[@intCast(id)] else .nothing;
         if (want == .whole or (id == Protocol.play.toClient.packetId(.level_chunk_with_light) and worker.swarm.config.kind == .warp)) return self.readWhole(worker, buffer, from, to);
-        // Block changes are read whole while the bench waits to see blocks set.
-        if (isBlockChange(id) and self.watchesBlocks(worker)) return self.readWhole(worker, buffer, from, to);
+        // Block changes are read whole while the bench waits to see blocks set, and where bots
+        // collide with blocks.
+        if (isBlockChange(id) and (self.watchesBlocks(worker) or self.collides())) return self.readWhole(worker, buffer, from, to);
+        // A chunk of the blocks bots collide with that no bot read before is read whole.
+        if (id == Protocol.play.toClient.packetId(.level_chunk_with_light) and self.collidesIn(reader)) return self.readWhole(worker, buffer, from, to);
         // A chunk no bot read before is read on through its heightmaps, which bots walk on and
         // place their blocks above.
         if (id == Protocol.play.toClient.packetId(.level_chunk_with_light) and self.walksOn(reader)) {
@@ -948,6 +963,22 @@ pub const Bot = struct {
         }
         self.account(id, to - from, decoded);
         try self.playPacket(worker, id, &reader, to - from);
+    }
+
+    fn collides(self: *const Bot) bool {
+        const ground = self.ground orelse return false;
+        return ground.blocks != null;
+    }
+
+    /// Whether the chunk whose packet the reader is at is one of the blocks bots collide with,
+    /// which no bot read before.
+    fn collidesIn(self: *const Bot, reader: Reader) bool {
+        const ground = self.ground orelse return false;
+        const blocks = ground.blocks orelse return false;
+        var at = reader;
+        const x = at.int(i32) catch return false;
+        const z = at.int(i32) catch return false;
+        return blocks.wants(x, z);
     }
 
     /// Whether the bot reads the ground of the chunk whose packet the reader is at, which no bot
@@ -968,7 +999,7 @@ pub const Bot = struct {
         while (true) : (taken *= 8) {
             const end = @min(to, from + taken);
             self.decrypt(buffer, from, end, worker.plain);
-            if (inflatePrefix(&worker.inflating, worker.plain[0 .. end - from], output)) |_| {
+            if (worker.recent.first(worker.plain[0 .. end - from], output)) |_| {
                 return output;
             } else |err| if (end == to) return err;
         }
@@ -1149,10 +1180,13 @@ pub const Bot = struct {
             // The chunk's x and z lead the packet, which the farm check below reads whole.
             const at = reader.bytes[reader.at..];
             if (at.len >= 8) {
-                self.loaded.insert(std.mem.readInt(i32, at[0..4], .big), std.mem.readInt(i32, at[4..8], .big));
+                const chunk_x = std.mem.readInt(i32, at[0..4], .big);
+                const chunk_z = std.mem.readInt(i32, at[4..8], .big);
+                self.loaded.insert(chunk_x, chunk_z);
                 if (self.ground) |ground| {
                     var heightmaps: Reader = .{ .bytes = at[8..] };
-                    try ground.read(std.mem.readInt(i32, at[0..4], .big), std.mem.readInt(i32, at[4..8], .big), &heightmaps);
+                    try ground.read(chunk_x, chunk_z, &heightmaps);
+                    if (ground.blocks) |blocks| if (blocks.wants(chunk_x, chunk_z)) try blocks.store(chunk_x, chunk_z, at[8..]);
                 }
             }
             self.counters.add(.chunks, 1);
@@ -1237,7 +1271,7 @@ pub const Bot = struct {
         } else if (isBlockChange(id)) {
             self.counters.add(.block_changes, 1);
             // One read only in part, as what it waits for began after it came, holds none of it.
-            if (self.watchesBlocks(worker)) self.sawBlocks(&worker.swarm.watches, id == In.packetId(.block_update), reader) catch |err| if (err != error.Truncated) return err;
+            if (self.watchesBlocks(worker) or self.collides()) self.sawBlocks(&worker.swarm.watches, id == In.packetId(.block_update), reader) catch |err| if (err != error.Truncated) return err;
         } else if (id == In.packetId(.start_configuration)) {
             var packet: Packet = .init(&buffer, Out.packetId(.configuration_acknowledged));
             try self.queue(packet.bytes());
@@ -1369,7 +1403,8 @@ pub const Bot = struct {
 
     /// Keeps where the bot just told the server it is, for other bots to read.
     fn tell(self: *Bot) void {
-        for (&self.told, self.position) |*axis, at| axis.store(@bitCast(at), .release);
+        const told = self.told orelse return;
+        for (told, self.position) |*axis, at| axis.store(@bitCast(at), .release);
     }
 
     /// Whether the bot is on the ground and walked into something, as its movement says.
@@ -1438,7 +1473,7 @@ pub const Bot = struct {
     /// actions however fast it shows them. A block not shown within the patience counts as
     /// taking the patience. Where the bot knows of no cell it can place in, or has yet to confirm
     /// where it was put, it does nothing that time, which counts for nothing.
-    pub fn act(self: *Bot, moment: u64, bots: []const Bot) !void {
+    pub fn act(self: *Bot, moment: u64, told: []const Told) !void {
         self.action_due_ns = moment + action_gap_ns + self.random.random().uintLessThan(u64, action_jitter_ns);
         var index: usize = 0;
         while (index < self.mark_count) {
@@ -1452,7 +1487,7 @@ pub const Bot = struct {
         // Not while a teleport is still to be confirmed, or before it said its world is loaded, as
         // servers ignore a player's clicks until then.
         if (self.unconfirmed != null) return;
-        const cell = self.markCell(bots) orelse return;
+        const cell = self.markCell(told) orelse return;
         assert(self.mark_count < self.marks.len);
         self.marks[self.mark_count] = .{ .at = cell, .sent_ns = moment };
         self.mark_count += 1;
@@ -1470,7 +1505,7 @@ pub const Bot = struct {
     /// was sent have it, so air or a plant a block takes the place of, in a chunk it holds, clear
     /// of every other player's box, and with no other bot's block in it, over it or under it,
     /// which it would take for its own. None where it holds no such cell.
-    fn markCell(self: *Bot, bots: []const Bot) ?[3]i32 {
+    fn markCell(self: *Bot, told: []const Told) ?[3]i32 {
         const ground = self.ground orelse return null;
         const feet: [3]i32 = .{ @intFromFloat(@floor(self.position[0])), @intFromFloat(@floor(self.position[1])), @intFromFloat(@floor(self.position[2])) };
         const eyes: [3]f64 = .{ self.position[0], self.position[1] + eye_height, self.position[2] };
@@ -1480,10 +1515,10 @@ pub const Bot = struct {
         var near: [mark_neighbours][3]f64 = undefined;
         var near_count: usize = 0;
         const lowest: f64 = @floatFromInt(feet[1] + mark_cells[0][1]);
-        for (bots) |*other| {
-            if (other == self) continue;
+        for (told, 0..) |*other, index| {
+            if (index == self.index) continue;
             var at: [3]f64 = undefined;
-            for (&at, &other.told) |*axis, *told| axis.* = @bitCast(told.load(.acquire));
+            for (&at, other) |*axis, *value| axis.* = @bitCast(value.load(.acquire));
             if (!(at[1] + player_height + mark_clearance > lowest)) continue;
             if (@abs(at[0] - eyes[0]) > mark_reach + 1 or @abs(at[2] - eyes[2]) > mark_reach + 1 or @abs(at[1] - eyes[1]) > mark_reach + player_height) continue;
             if (near_count == near.len) return null;
@@ -1558,6 +1593,7 @@ pub const Bot = struct {
             const position: [3]i32 = .{ @intCast(packed_position >> 38), @intCast(packed_position << 52 >> 52), @intCast(packed_position << 26 >> 38) };
             const state: u32 = @intCast(try reader.varint());
             watches.saw(position, state);
+            if (self.ground) |ground| if (ground.blocks) |blocks| blocks.set(position, state);
             return self.sawBlock(position, state);
         }
         const section: i64 = @bitCast(try reader.int(u64));
@@ -1568,6 +1604,7 @@ pub const Bot = struct {
             const position: [3]i32 = .{ base[0] + @as(i32, @intCast(entry >> 8 & 15)), base[1] + @as(i32, @intCast(entry & 15)), base[2] + @as(i32, @intCast(entry >> 4 & 15)) };
             const state: u32 = @intCast(entry >> 12);
             watches.saw(position, state);
+            if (self.ground) |ground| if (ground.blocks) |blocks| blocks.set(position, state);
             try self.sawBlock(position, state);
         }
     }
@@ -1733,7 +1770,8 @@ const Worker = struct {
     plain: []u8,
     /// Where bots inflate the start of a chunk they read on into, and of any packet.
     ground_start: [ground_peek]u8 = undefined,
-    inflating: [ground_peek + 258]u8 = undefined,
+    /// The starts of packets the worker's bots inflated lately, which the server sent to many.
+    recent: inflate.Recent = .{},
     workspace: java.Wire.Workspace,
     /// Made on the worker's own thread as it starts, with room for `ring_entries`.
     ring: linux.IoUring = undefined,
@@ -1819,7 +1857,7 @@ const Worker = struct {
                     if (moment >= due.*) {
                         const bot = &swarm.bots[index];
                         if (bot.phase.load(.monotonic) == .play) {
-                            bot.act(moment, swarm.bots) catch |err| bot.fail(err, "action failed");
+                            bot.act(moment, swarm.told) catch |err| bot.fail(err, "action failed");
                             due.* = bot.action_due_ns;
                             self.look(bot);
                         } else due.* = std.math.maxInt(u64);
@@ -2090,7 +2128,9 @@ pub const Watches = struct {
     /// What a bot was told: the block at `position` is now `state`.
     pub fn saw(self: *Watches, position: [3]i32, state: u32) void {
         const blocks = Version.Registry.block_state_to_block;
-        if (state >= blocks.len) return;
+        // Once every block was seen, as it is all of a run after the bench set them, there is
+        // nothing to look for, and every bot is told of every block change.
+        if (state >= blocks.len or self.done()) return;
         for (self.watches[0..self.count.load(.acquire)]) |*each| {
             if (!std.meta.eql(each.position, position) or each.block != blocks[state]) continue;
             if (!each.seen.swap(true, .acq_rel)) _ = self.unseen.fetchSub(1, .release);
@@ -2161,6 +2201,8 @@ pub const Swarm = struct {
     config: Configuration,
     address: linux.sockaddr.in,
     bots: []Bot,
+    /// Each bot's `told`, by index.
+    told: []Told,
     workers: []Worker,
     started_ns: u64 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -2187,20 +2229,24 @@ pub const Swarm = struct {
             .config = config,
             .address = .{ .port = std.mem.nativeToBig(u16, config.port), .addr = std.mem.nativeToBig(u32, 0x7f000001) },
             .bots = try allocator.alloc(Bot, bots),
+            .told = try allocator.alloc(Told, bots),
             .workers = try allocator.alloc(Worker, workers),
             .ground = if (config.kind != .warp) ground: {
                 const ground = try allocator.create(Ground);
                 ground.* = .{};
+                if (config.kind == .wander) ground.blocks = try Blocks.create(allocator, ground);
                 break :ground ground;
             } else null,
         };
-        for (self.bots, 0..) |*bot, index| {
+        for (self.bots, self.told, 0..) |*bot, *told, index| {
+            told.* = told_nowhere;
             bot.* = .{
                 .index = @intCast(index),
                 .input = try allocator.alloc(u8, cfb8.lead + input_capacity + cfb8.slack),
                 .output = try allocator.alloc(u8, output_capacity),
                 .random = .init(0x5eed_0000 + index),
                 .ground = self.ground,
+                .told = told,
             };
             if (config.kind == .@"item-loop") {
                 const adds = try allocator.create(std.AutoHashMapUnmanaged(i32, Added));
@@ -2488,22 +2534,6 @@ fn readVarint(bytes: []const u8) !struct { i32, usize } {
     return error.InvalidVarint;
 }
 
-/// The first `output.len` bytes a zlib stream decodes to, inflating no further: most of a chunk
-/// is never read, and inflating all of it was most of what the bots spent. Fails when
-/// `compressed` ends before them, as it does when only the start of a stream was decrypted. The
-/// stream's checksum, at its end, goes unchecked.
-fn inflatePrefix(room: *[ground_peek + 258]u8, compressed: []const u8, output: []u8) !void {
-    var input: std.Io.Reader = .fixed(compressed);
-    // Decoding straight into the output, with no window of its own, as nothing it decodes this
-    // early refers further back than the output holds.
-    var decompress: std.compress.flate.Decompress = .init(&input, .zlib, &.{});
-    // Room for a whole match past the bytes wanted, which a match may write in one piece.
-    assert(output.len <= ground_peek);
-    var writer: std.Io.Writer = .fixed(room[0..]);
-    decompress.reader.streamExact(&writer, output.len) catch |err| return decompress.err orelse err;
-    @memcpy(output, room[0..output.len]);
-}
-
 /// The most of a packet the bots decode when they read only its start: its id and, for a chunk,
 /// the position after it.
 const peek_maximum = 16;
@@ -2560,7 +2590,7 @@ test "frames read the same whole, however they arrive and however little of each
     defer allocator.free(plain);
     const input = try allocator.alloc(u8, cfb8.lead + 4096 + cfb8.slack);
     defer allocator.free(input);
-    var swarm: Swarm = .{ .allocator = allocator, .config = .{ .port = 0, .kind = .idle, .terrain = .flat, .join_interval_ns = 0 }, .address = undefined, .bots = &.{}, .workers = &.{} };
+    var swarm: Swarm = .{ .allocator = allocator, .config = .{ .port = 0, .kind = .idle, .terrain = .flat, .join_interval_ns = 0 }, .address = undefined, .bots = &.{}, .told = &.{}, .workers = &.{} };
     var worker: Worker = .{ .swarm = &swarm, .first = 0, .last = 0, .decoded = &.{}, .overflow = overflow, .plain = plain, .workspace = undefined, .ring_entries = 0, .completions = &.{}, .due = &.{}, .list = &.{} };
     for ([_]bool{ false, true }) |encrypted| {
         var output: [output_capacity]u8 = undefined;
@@ -2588,33 +2618,9 @@ test "frames read the same whole, however they arrive and however little of each
     }
 }
 
-test "a zlib stream's first bytes inflate from the start of it alone" {
-    var encoder: @import("deflate").Encoder = try .init(std.testing.allocator, 6);
-    defer encoder.deinit();
-    var prng: std.Random.DefaultPrng = .init(1);
-    var data: [64 * 1024]u8 = undefined;
-    var compressed: [80 * 1024]u8 = undefined;
-    var room: [ground_peek + 258]u8 = undefined;
-    // Random bytes, a chunk's shape of a short header and long runs, and runs from the first byte.
-    for (0..3) |pattern| {
-        switch (pattern) {
-            0 => prng.random().bytes(&data),
-            1 => {
-                prng.random().bytes(data[0..16]);
-                for (data[16..], 16..) |*byte, index| byte.* = @truncate(index / 4096);
-            },
-            else => @memset(&data, 7),
-        }
-        const stream = try encoder.encode(&data, &compressed);
-        for ([_]usize{ 1, 9, peek_maximum }) |wanted| {
-            var output: [peek_maximum]u8 = undefined;
-            try inflatePrefix(&room, stream, output[0..wanted]);
-            try std.testing.expectEqualSlices(u8, data[0..wanted], output[0..wanted]);
-        }
-        // Too little of the stream fails rather than decoding something else.
-        var output: [peek_maximum]u8 = undefined;
-        try std.testing.expect(std.meta.isError(inflatePrefix(&room, stream[0..2], &output)));
-    }
+test {
+    _ = inflate;
+    _ = Blocks;
 }
 
 test "block positions pack as the protocol expects" {
