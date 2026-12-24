@@ -122,7 +122,9 @@ if wants pumpkin; then
   git submodule update --init --recursive servers/pumpkin
   # Its items keep their age unsigned and their pickup delay in a byte, so an item summoned with a
   # negative age, as lasting longer, is gone the next tick, and one never to be picked up merges.
-  for patch in "$root/patches/pumpkin-item-age.patch"; do
+  # It reads the sky light vanilla leaves out above a chunk's topmost lit section as dark, where
+  # vanilla reads full sky, and lights it again from dark around each block placed there.
+  for patch in "$root/patches/pumpkin-item-age.patch" "$root/patches/pumpkin-sky-light.patch"; do
     git -C servers/pumpkin apply --reverse --check "$patch" 2>/dev/null || git -C servers/pumpkin apply "$patch"
   done
   rust=1.99.1

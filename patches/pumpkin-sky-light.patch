@@ -1,0 +1,24 @@
+diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
+index ec64a88a2..15b12d905 100644
+--- a/crates/pumpkin-world/src/chunk/format/mod.rs
++++ b/crates/pumpkin-world/src/chunk/format/mod.rs
+@@ -371,6 +371,19 @@ impl ChunkData {
+             }
+         }
+ 
++        // Vanilla saves no sky light for the sections above the topmost one it stores and reads
++        // them as full sky (`SkyLightSectionStorage.getLightValue`). A chunk with no sky light at
++        // all, as in a dimension without a sky, has no topmost section and stays as it is.
++        if let Some(top) = sky_lights
++            .iter()
++            .rposition(|light| matches!(light, LightContainer::Full(_)))
++        {
++            for light in &mut sky_lights[top + 1..] {
++                // Filled rather than `Empty`, which the pump format saves as dark.
++                *light = LightContainer::new_filled(15);
++            }
++        }
++
+         // Assemble the LightEngine
+         let light_engine = ChunkLight {
+             block_light: block_lights.into_boxed_slice(),
