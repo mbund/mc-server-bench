@@ -620,7 +620,8 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
         },
         .pumpkin => {
             // Pumpkin reads its settings from the directory it runs in and fills in every one left
-            // out with its default.
+            // out with its default. Its telemetry heartbeat and update check are turned off, as a
+            // benchmark calls no outside service.
             try cwd.writeFile(io, .{ .sub_path = try path(allocator, options.directory, "pumpkin.toml"), .data = try std.fmt.allocPrint(allocator,
                 \\default_gamemode = "Creative"
                 \\default_difficulty = "Easy"
@@ -636,6 +637,12 @@ fn prepare(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
                 \\simulation_distance = {d}
                 \\
                 \\[networking.bedrock]
+                \\enabled = false
+                \\
+                \\[telemetry]
+                \\enabled = false
+                \\
+                \\[update_checker]
                 \\enabled = false
                 \\
             , .{ terrain_seed, config.port, config.maxPlayers(options.players), scenario.view_distance, config.simulation_distance }) });
@@ -723,6 +730,12 @@ fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !voi
         \\  player-max-chunk-send-rate: -1.0
         \\misc:
         \\  max-joins-per-tick: 4096
+        \\
+    });
+    // Paper and Folia send bStats their metrics every 30 minutes, which no benchmark should.
+    try cwd.createDirPath(io, try std.fs.path.join(allocator, &.{ options.directory, "plugins", "bStats" }));
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "plugins", "bStats", "config.yml" }), .data =
+        \\enabled: false
         \\
     });
     // Bukkit refuses a connection from an address that connected less than 4 seconds before,
