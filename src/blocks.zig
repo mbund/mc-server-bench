@@ -145,8 +145,9 @@ fn shapeOf(self: *const Blocks, state: u32) !u16 {
 }
 
 /// Keeps the chunk's blocks from its packet, the whole of it after its position, unless another
-/// bot did.
-pub fn store(self: *Blocks, chunk_x: i32, chunk_z: i32, packet: []const u8) !void {
+/// bot did. Out of line, as no other packet a bot reads needs the room a section takes on the
+/// stack, which is probed on every call to whatever holds it.
+pub noinline fn store(self: *Blocks, chunk_x: i32, chunk_z: i32, packet: []const u8) !void {
     const index = chunkIndex(chunk_x, chunk_z) orelse return;
     while (!self.lock.tryLock()) std.atomic.spinLoopHint();
     defer self.lock.unlock();
@@ -272,7 +273,9 @@ pub fn set(self: *Blocks, position: [3]i32, state: u32) void {
     const shape = self.shapeOf(state) catch return;
     const y: usize = @intCast(position[1] - bottom);
     const at = y * 256 + @as(usize, @intCast(position[2] & 15)) * 16 + @as(usize, @intCast(position[0] & 15));
-    @atomicStore(u16, &self.shapes[index][at], shape, .monotonic);
+    // Every bot in sight of the block is told of it, and the first sets it: the others leave the
+    // line they read shared, rather than take it from each other's cores.
+    if (@atomicLoad(u16, &self.shapes[index][at], .monotonic) != shape) @atomicStore(u16, &self.shapes[index][at], shape, .monotonic);
 }
 
 /// The shape of the block, or null where its chunk is not kept: nothing above the world, and

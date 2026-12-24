@@ -618,11 +618,6 @@ pub const Bot = struct {
     action_due_ns: u64 = 0,
     /// When the bot may start joining, once the swarm admits it.
     due_ns: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
-    /// What the server sent before play, and in play by packet id: as it crossed the wire,
-    /// compressed, and as decoded. Only the bot's worker writes these, so they are read after
-    /// the swarm stops.
-    setup: Traffic = .{},
-    play: [256]Traffic = @splat(.{}),
 
     /// Where scenarios lay their spots out from: the middle of the origin's column, which every
     /// world was pregenerated around, the same on every server. Not the spawn a server reports,
@@ -909,7 +904,7 @@ pub const Bot = struct {
                 const id: usize = if (low < 0x80) low else @as(usize, low & 0x7f) | @as(usize, high) << 7;
                 const want: Want = if (id < wants.len) wants[id] else .nothing;
                 if (want == .nothing) {
-                    self.account(@intCast(id), to - from, to - from - compressed);
+                    self.account(worker, @intCast(id), to - from, to - from - compressed);
                     return;
                 }
                 if (want == .whole) return self.readWhole(worker, buffer, from, to);
@@ -966,7 +961,7 @@ pub const Bot = struct {
             reader = .{ .bytes = body };
             _ = try reader.varint();
         }
-        self.account(id, to - from, decoded);
+        self.account(worker, id, to - from, decoded);
         try self.playPacket(worker, id, &reader, to - from);
     }
 
@@ -1011,11 +1006,11 @@ pub const Bot = struct {
     }
 
     /// Counts a frame the bot read, under the packet's id in play.
-    fn account(self: *Bot, id: i32, wire: usize, decoded: usize) void {
+    fn account(self: *Bot, worker: *Worker, id: i32, wire: usize, decoded: usize) void {
         self.counters.add(.packets_in, 1);
         self.recent[self.recent_count % self.recent.len] = .{ .id = id, .wire = @intCast(wire), .decoded = @intCast(decoded) };
         self.recent_count += 1;
-        const traffic = if (self.phase.load(.monotonic) == .play and id >= 0 and id < self.play.len) &self.play[@intCast(id)] else &self.setup;
+        const traffic = if (self.phase.load(.monotonic) == .play and id >= 0 and id < worker.play.len) &worker.play[@intCast(id)] else &worker.setup;
         traffic.count += 1;
         traffic.wire_bytes += wire;
         traffic.decoded_bytes += decoded;
@@ -1040,7 +1035,7 @@ pub const Bot = struct {
         }
         var reader: Reader = .{ .bytes = body };
         const id = try reader.varint();
-        self.account(id, raw.len, body.len);
+        self.account(worker, id, raw.len, body.len);
         switch (self.phase.load(.monotonic)) {
             .login => try self.loginPacket(worker, id, &reader),
             .configuration => try self.configurationPacket(id, &reader),
@@ -1787,8 +1782,8 @@ const Worker = struct {
     alarm_time: linux.kernel_timespec = undefined,
     /// When the worker next reads every socket.
     next_read: u64 = 0,
-    /// When each bot next acts, or never, as of the last pass that looked at every bot: apart
-    /// from the bots, so a pass an action is due in, most of them, reads little more than it.
+    /// When each bot next acts, or never: set by the first pass that looks at every bot once it
+    /// plays, then by each action. Apart from the bots, so a pass reads little more than it.
     due: []u64,
     /// Bots to look at before the next pass that looks at every one: to send for, or read again.
     list: []usize,
@@ -1797,6 +1792,11 @@ const Worker = struct {
     sends: [java.Cipher.stream_lanes]usize = undefined,
     sends_count: usize = 0,
     thread: ?std.Thread = null,
+    /// What the server sent its bots before play, and in play by packet id: as it crossed the
+    /// wire, compressed, and as decoded. The worker's own rather than each bot's, as only totals
+    /// are reported, so they stay in its cache. Read after the swarm stops.
+    setup: Traffic = .{},
+    play: [256]Traffic = @splat(.{}),
 
     const Request = enum(u2) { receive, send, connect, alarm };
 
@@ -1851,8 +1851,11 @@ const Worker = struct {
             // Most passes are for one bot's action, or for what a few received. Only those that
             // read or tick look at every bot.
             const every = reading or ticking;
+            // A bot with an action due keeps it until then, when the bot is looked at, so only
+            // those with none are: those yet to play, or which stopped.
             if (every) for (swarm.bots[self.first..self.last], self.due) |*bot, *due| {
-                due.* = if (bot.phase.load(.monotonic) == .play and bot.spawned and swarm.config.kind.acts(bot.index)) bot.action_due_ns else std.math.maxInt(u64);
+                if (due.* != std.math.maxInt(u64)) continue;
+                if (bot.phase.load(.monotonic) == .play and bot.spawned and swarm.config.kind.acts(bot.index)) due.* = bot.action_due_ns;
             };
             var next_action: u64 = std.math.maxInt(u64);
             for (self.due) |due| next_action = @min(next_action, due);
@@ -2278,6 +2281,7 @@ pub const Swarm = struct {
                 .list = try allocator.alloc(usize, last - first),
                 .completions = try allocator.alloc(linux.io_uring_cqe, 6 * (last - first) + 32),
             };
+            @memset(worker.due, std.math.maxInt(u64));
         }
         return self;
     }
@@ -2600,6 +2604,7 @@ test "frames read the same whole, however they arrive and however little of each
     var worker: Worker = .{ .swarm = &swarm, .first = 0, .last = 0, .decoded = &.{}, .overflow = overflow, .plain = plain, .workspace = undefined, .ring_entries = 0, .completions = &.{}, .due = &.{}, .list = &.{} };
     for ([_]bool{ false, true }) |encrypted| {
         var output: [output_capacity]u8 = undefined;
+        worker.play = @splat(.{});
         var bot: Bot = .{ .index = 1, .input = input, .output = &output, .random = .init(0), .compressed = true, .threshold = 256 };
         bot.phase.store(.play, .monotonic);
         if (encrypted) {
@@ -2618,7 +2623,7 @@ test "frames read the same whole, however they arrive and however little of each
         try std.testing.expectEqual(cfb8.lead, bot.filled);
         try std.testing.expectEqual(chunks, bot.counters.get(.chunks));
         try std.testing.expectEqual(alives, bot.counters.get(.keepalives));
-        try std.testing.expectEqual(moves, bot.play[@intCast(In.packetId(.move_entity_pos))].count);
+        try std.testing.expectEqual(moves, worker.play[@intCast(In.packetId(.move_entity_pos))].count);
         try std.testing.expectEqual(chunks + alives + moves, bot.counters.get(.packets_in));
         try std.testing.expectEqual(@as(?u32, null), worker.overflow_owner);
     }

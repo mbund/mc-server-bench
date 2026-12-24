@@ -1790,7 +1790,7 @@ fn traffic(allocator: std.mem.Allocator, swarm: *bot.Swarm) !TrafficSummary {
     const players: f64 = @floatFromInt(swarm.joining().len);
     var summary: TrafficSummary = .{};
     var totals: [256]bot.Traffic = @splat(.{});
-    for (swarm.bots) |*each| {
+    for (swarm.workers) |*each| {
         summary.setup_kb_per_player += kilobytes(each.setup.wire_bytes) / players;
         summary.setup_decoded_kb_per_player += kilobytes(each.setup.decoded_bytes) / players;
         for (&totals, each.play) |*total, kind| {
