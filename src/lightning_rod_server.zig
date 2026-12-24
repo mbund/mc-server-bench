@@ -24,16 +24,12 @@ pub fn main(init: std.process.Init) !void {
     var memory = lightning_rod.Memory.init(std.heap.page_allocator, init.io);
     defer memory.deinit();
     const allocator = memory.allocator("bootstrap");
-    // The bench passes the room it gives every server for the run, and room for the most cows or
-    // items it summons.
+    // The bench passes the room it gives every server for the run. The most cows or items it
+    // summons comes with it, and is not needed: entities share the memory the machine has.
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
     if (arguments.len != 3) return error.MissingArguments;
     const max_players = try std.fmt.parseInt(usize, arguments[1], 10);
-    const cows = try std.fmt.parseInt(usize, arguments[2], 10);
-    // Entity memory for the players, and for the most cows at four times the 2 KiB each takes:
-    // 8192 cows use 15 of the default's 64 MiB.
-    var entity_configuration = vanilla.Entities.Configuration.forPlayers(max_players);
-    entity_configuration.memory = @max(entity_configuration.memory, entity_configuration.player_memory + cows * 8 * 1024);
+    const entity_configuration = vanilla.Entities.Configuration.forPlayers(max_players);
 
     const gameplay = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(vanilla.plugins(), .{
