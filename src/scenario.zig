@@ -16,9 +16,10 @@ pub const view_distance = config.view_distance;
 const flight_speed = 1.0;
 /// Blocks per tick a bot walks to its spot, the most a scenario moves a bot on the ground.
 pub const travel_speed = 0.5;
-/// The height flying bots fly at, above every peak vanilla generates, so no terrain is in their
-/// way.
-const cruise_altitude = 300;
+/// How high explorers fly over the flat ground.
+const explore_height = 16;
+/// How far from its spot a bot in `spread` looks for firm ground, where its spot has none.
+const stand_reach = 8;
 /// Blocks between neighbouring spots in `spread`: wider than a view, so views do not overlap.
 const spread_spacing = 2 * (view_distance + 1) * 16;
 /// How far wandering bots stray from the origin.
@@ -30,12 +31,13 @@ const spot_spacing = 2;
 const golden_angle = std.math.pi * (3 - @sqrt(5.0));
 
 pub const Kind = enum {
-    /// Everyone hovers still above the origin, at a spot of their own.
+    /// Everyone stands still on the ground near the origin, at a spot of their own.
     idle,
     /// Everyone is moved to a spot of their own on the ground near the origin, then walks about
     /// as BotMark's bots do, in sight of the others.
     wander,
-    /// Everyone flies to a spot of their own, far from the others, and stays there.
+    /// Everyone is moved to a spot of their own on the ground, far from the others, and stands
+    /// there.
     spread,
     /// Everyone flies back and forth across the pregenerated flat world, never stopping.
     explore,
@@ -132,10 +134,10 @@ pub const Kind = enum {
 
     pub fn description(kind: Kind) []const u8 {
         return switch (kind) {
-            .idle => "Everyone is moved to a spot of their own above the origin, two blocks from the next, and hovers there.",
+            .idle => "Everyone is moved to a spot of their own on the ground near the origin, two blocks from the next, and stands still there. The spots are the nearest on firm ground, past water, lava and treetops, the same on every server.",
             .wander => "Everyone is moved to a spot of their own on the ground near the origin, then gets about as Pumpkin's BotMark has its bots do: walking a few blocks at a time on the terrain in random directions, jumping, looking around, swinging an arm now and then and chatting every 8 to 12 seconds, within 24 blocks of the origin, in sight of each other.",
-            .spread => "Everyone is moved to a spot of their own, far enough apart that views never overlap, and hovers there.",
-            .explore => "Everyone flies back and forth across the pregenerated world at 20 blocks a second, so servers load and send terrain from disk.",
+            .spread => "Everyone is moved to a spot of their own on the ground, far enough apart that views never overlap, and stands still there, on the nearest firm ground.",
+            .explore => "Everyone flies back and forth across the pregenerated world at 20 blocks a second, 16 blocks over the ground, so servers load and send terrain from disk.",
             .build => "Everyone places or breaks a block every tick at a spot of their own near the origin.",
             .cows => "One player stands at spawn while cows are summoned touching on a square spiral around them, more each step, all in view and ticking.",
             .warp => "122,880 ticks back to back with no one online, like `/tick sprint`, over a sugar cane farm with 128 cows. A player then joins to check every cane grew.",
@@ -202,10 +204,10 @@ test "a full view is the chunks vanilla tracks" {
 /// above the terrain took minutes a step and measured nothing.
 pub fn startSpot(configuration: bot_module.Configuration, bot: *const Bot, count: usize) ?[3]f64 {
     return switch (configuration.kind) {
-        .idle => spot(bot),
+        .idle => (idleSpot(bot) orelse return null).at,
         .wander => groundSpot(bot),
-        .spread => spreadSpot(bot, configuration.terrain),
-        .explore => .{ bot.home()[0], cruise_altitude, bot.home()[2] },
+        .spread => (standAt(bot, configuration.terrain, spreadSpot(bot, configuration.terrain)) orelse return null).at,
+        .explore => exploreStart(bot),
         .build => buildTarget(bot, count),
         .@"item-loop" => station(bot),
         .warp => @import("farm.zig").away_spot,
@@ -213,16 +215,28 @@ pub fn startSpot(configuration: bot_module.Configuration, bot: *const Bot, count
     };
 }
 
-/// Whether the bot is at its start, holding still until the server moved it there. The last
-/// fraction of a block the move rounds away it covers itself, which marks it arrived.
+/// Whether the bot is at its start, holding still until the server moved it there. Once moved,
+/// it steps a sixteenth of a block east and back, as a player moved somewhere moves, which keeps
+/// a bot on a block's middle within its block. Pumpkin sends a player moved the chunks around
+/// it only once it moves. The last fraction of a block the server's move rounds away it covers
+/// itself, which marks it arrived.
 fn arrive(bot: *Bot, target: [3]f64, flying: bool) !bool {
     if (!bot.placed) {
         try still(bot);
         return false;
     }
     if (flying) try bot.fly();
+    if (!bot.stepped) {
+        bot.stepped = true;
+        bot.position[0] += arrival_step;
+        try bot.move(false);
+        return false;
+    }
     return travel(bot, target, travel_speed);
 }
+
+/// How far a bot steps once moved to its start.
+const arrival_step = 1.0 / 16.0;
 
 pub fn step(configuration: bot_module.Configuration, bot: *Bot, count: usize) !void {
     try bot.confirm(false);
@@ -244,12 +258,9 @@ fn still(bot: *Bot) !void {
     if ((bot.ticks + bot.index) % 20 == 0) try bot.move(false);
 }
 
-/// The warp's player, once moved away from the farm, steps a little from where it was put, as a
-/// player does, then stands: Pumpkin sends a player moved the chunks around it only once it moves.
+/// The warp's player, once moved away from the farm, stands there.
 fn waitAway(bot: *Bot) !void {
-    if (!bot.placed) return still(bot);
-    const away = @import("farm.zig").away_spot;
-    if (try travel(bot, .{ away[0] + 0.25, away[1], away[2] }, travel_speed)) try still(bot);
+    if (try arrive(bot, @import("farm.zig").away_spot, false)) try still(bot);
 }
 
 /// The bot's place at the item loop's station, from where it spawned, as the loop's.
@@ -269,20 +280,76 @@ fn loop(bot: *Bot) !void {
     try still(bot);
 }
 
-/// The bot's own spot above the origin, where idle bots hover.
-fn spot(bot: *const Bot) [3]f64 {
-    var at = config.spotPosition(bot.index, bot.home(), spot_spacing);
-    at[1] = cruise_altitude;
-    return at;
+/// The bot's own spot near the origin, as x and z, where wandering bots set out from.
+fn spot(bot: *const Bot) [2]f64 {
+    const at = config.spotPosition(bot.index, bot.home(), spot_spacing);
+    return .{ at[0], at[2] };
+}
+
+/// Where an idle bot stands, once the bots know the ground around the origin: on firm ground,
+/// two blocks from the next, as `Blocks.standSpot` lays the spots out.
+fn idleSpot(bot: *const Bot) ?Blocks.Spot {
+    const ground = bot.ground orelse return null;
+    const blocks = ground.blocks orelse return null;
+    return blocks.standSpot(bot.index, spot_spacing);
+}
+
+/// Where a bot standing still at its spot in `spread` stands, once it knows the ground there,
+/// and whether on firm ground. On firm ground at the spot, or else on the nearest east and south
+/// of it, up to `stand_reach` blocks, looked for in the same order on every server. Where there
+/// is none it hovers over the spot, on top of what is there. The ground is read where the
+/// terrain is the same as at the spot, near the origin, where the bots hold it from joining: on
+/// flat terrain in the chunk at the origin, as every column is the same, and on a tiled world in
+/// the tile around the origin.
+fn standAt(bot: *const Bot, terrain: @import("server.zig").Terrain, at: [2]f64) ?Blocks.Spot {
+    const blocks = blocksOf(bot) orelse return null;
+    const read: [2]f64 = switch (terrain) {
+        .flat, .wide => .{ @mod(at[0], 16), @mod(at[1], 16) },
+        .tiled => .{ @mod(at[0] + tile.spacing / 2, tile.spacing) - tile.spacing / 2, @mod(at[1] + tile.spacing / 2, tile.spacing) - tile.spacing / 2 },
+        .real => at,
+    };
+    var radius: i32 = 0;
+    while (radius <= stand_reach) : (radius += 1) {
+        var dz: i32 = 0;
+        while (dz <= radius) : (dz += 1) {
+            var dx: i32 = 0;
+            while (dx <= radius) : (dx += 1) {
+                if (@max(dx, dz) != radius) continue;
+                const x: f64 = @floatFromInt(dx);
+                const z: f64 = @floatFromInt(dz);
+                const ground = blocks.stand(read[0] + x, read[1] + z) orelse return null;
+                if (ground.firm) return .{ .at = .{ at[0] + x, ground.y, at[1] + z }, .firm = true };
+            }
+        }
+    }
+    const ground = blocks.stand(read[0], read[1]) orelse return null;
+    return .{ .at = .{ at[0], ground.y, at[1] }, .firm = false };
+}
+
+/// Where an explorer starts, over the origin at its height over the ground.
+fn exploreStart(bot: *const Bot) ?[3]f64 {
+    const ground = bot.ground orelse return null;
+    const height = ground.at(0, 0) orelse return null;
+    return .{ bot.home()[0], height + explore_height, bot.home()[2] };
+}
+
+/// Whether bots of the scenario stand on the ground the swarm keeps the blocks of.
+pub fn standsOnGround(kind: Kind) bool {
+    return kind == .idle or kind == .spread or kind == .wander;
+}
+
+/// A bot standing still, moved to where it stands, on firm ground or hovering, and held still.
+fn standStill(bot: *Bot, stand: ?Blocks.Spot) !void {
+    const at = stand orelse return still(bot);
+    if (try arrive(bot, at.at, !at.firm)) try still(bot);
 }
 
 /// The bot's own spot near the origin on the ground, where wandering bots set out from, once it
 /// knows the ground there, which the chunks it is sent as it joins show.
 fn groundSpot(bot: *const Bot) ?[3]f64 {
     const blocks = blocksOf(bot) orelse return null;
-    var at = spot(bot);
-    at[1] = blocks.spot(at[0], at[2]) orelse return null;
-    return at;
+    const at = spot(bot);
+    return .{ at[0], blocks.spot(at[0], at[1]) orelse return null, at[1] };
 }
 
 fn blocksOf(bot: *const Bot) ?*const Blocks {
@@ -290,15 +357,18 @@ fn blocksOf(bot: *const Bot) ?*const Blocks {
     return ground.blocks;
 }
 
-/// Whether the server can move the bot to where its scenario starts: for a wandering bot, once
-/// it knows the ground there. The bench asks from its own thread while the bots fill in the
-/// ground, each chunk of which is published whole.
+/// Whether the server can move the bot to where its scenario starts: once it knows the ground
+/// there, for a scenario starting on or over it. The bench asks from its own thread while the
+/// bots fill in the ground, each chunk of which is published whole.
 pub fn readyToStart(configuration: bot_module.Configuration, bot: *const Bot) bool {
-    return configuration.kind != .wander or groundSpot(bot) != null;
+    return switch (configuration.kind) {
+        .idle, .wander, .spread, .explore => startSpot(configuration, bot, 0) != null,
+        else => true,
+    };
 }
 
 fn idle(bot: *Bot) !void {
-    if (try arrive(bot, spot(bot), true)) try still(bot);
+    try standStill(bot, idleSpot(bot));
 }
 
 /// How a wandering bot gets about, as Pumpkin's BotMark has its bots do, with its timings in
@@ -512,31 +582,27 @@ fn sync(bot: *Bot) !void {
 
 /// The bot's own spot in `spread`: a sunflower layout, which keeps neighbours about the spacing
 /// apart however many bots there are.
-pub fn spreadTarget(bot: *const Bot) [3]f64 {
+fn spreadTarget(bot: *const Bot) [2]f64 {
     const index: f64 = @floatFromInt(bot.index + 1);
     const radius = @as(f64, spread_spacing) / @sqrt(std.math.pi) * @sqrt(index);
     const angle = index * golden_angle;
-    return .{ bot.home()[0] + @cos(angle) * radius, cruise_altitude, bot.home()[2] + @sin(angle) * radius };
+    return .{ bot.home()[0] + @cos(angle) * radius, bot.home()[2] + @sin(angle) * radius };
 }
 
 /// The bot's own spot in `spread` on a tiled world: the middle of a copy of its own, on a square
 /// spiral of copies out from the one around the origin, so its view holds only that copy.
-pub fn tiledTarget(bot: *const Bot) [3]f64 {
-    var at = config.spotPosition(bot.index, .{ 0, 0, 0 }, tile.spacing);
-    at[1] = cruise_altitude;
-    return at;
+fn tiledTarget(bot: *const Bot) [2]f64 {
+    const at = config.spotPosition(bot.index, .{ 0, 0, 0 }, tile.spacing);
+    return .{ at[0], at[2] };
 }
 
-/// The bot's own spot in `spread`, where the server moves it as it joins.
-pub fn spreadSpot(bot: *const Bot, terrain: @import("server.zig").Terrain) [3]f64 {
+/// The bot's own spot in `spread`, as x and z.
+fn spreadSpot(bot: *const Bot, terrain: @import("server.zig").Terrain) [2]f64 {
     return if (terrain == .tiled) tiledTarget(bot) else spreadTarget(bot);
 }
 
 fn spread(bot: *Bot, terrain: @import("server.zig").Terrain) !void {
-    if (try arrive(bot, spreadSpot(bot, terrain), true)) {
-        // Hovering in place, as a still client does.
-        if ((bot.ticks + bot.index) % 20 == 0) try bot.move(false);
-    }
+    try standStill(bot, standAt(bot, terrain, spreadSpot(bot, terrain)));
 }
 
 /// Blocks from the origin where an exploring bot turns back, so its view stays inside the flat
@@ -547,7 +613,7 @@ const explore_reach: f64 = @floatFromInt((@import("server.zig").Terrain.flat.rad
 /// the pregenerated world, so every chunk it reaches is on disk and none is generated.
 fn explore(bot: *Bot) !void {
     if (bot.counters.get(.arrived_ns) == 0) {
-        _ = try arrive(bot, .{ bot.home()[0], cruise_altitude, bot.home()[2] }, true);
+        _ = try arrive(bot, exploreStart(bot) orelse return still(bot), true);
         return;
     }
     // The heading is 0 flying out along the bot's line and pi flying back.

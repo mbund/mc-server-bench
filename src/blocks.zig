@@ -13,8 +13,9 @@ const Ground = @import("bot.zig").Ground;
 const Registry = Version.Registry;
 
 /// Chunks from `-radius` to `radius - 1` each way: every spot of 1024 wandering bots is within 40
-/// blocks of the origin, and they turn back past 24.
-pub const radius = 4;
+/// blocks of the origin, and they turn back past 24, and as many spots for bots standing still
+/// as there is room for players are on firm ground on vanilla's terrain, a forest by water.
+pub const radius = 5;
 const side = 2 * radius;
 const chunks = side * side;
 /// The overworld, which every terrain is.
@@ -64,8 +65,20 @@ stored: [chunks]std.atomic.Value(bool),
 lock: std.atomic.Mutex = .unlocked,
 /// Where a player stands on each column as its chunk came, before any bot placed a block.
 tops: [chunks][256]f64,
+/// The highest block on each column a player does not pass through, as its chunk came.
+top_states: [chunks][256]u32,
+/// Where bots standing still near the origin stand, laid out as far as the chunks kept reach:
+/// the first `spot_count`, of the spiral of spots to `spot_next`, on firm ground while
+/// `spot_firm`, then over the rest.
+spots: [spot_room]Spot,
+spot_count: std.atomic.Value(usize) = .init(0),
+spot_next: usize = 0,
+spot_firm: bool = true,
 /// Each block state's shape, fluids made solid.
 state_shapes: []u16,
+/// Whether a player stands still on each block state as on firm ground: a whole block, and no
+/// fluid, which a player could drown or burn in, leaves, a tree's canopy, or magma.
+firm_states: []bool,
 empty: u16,
 solid: u16,
 /// The cells claimed for bots' blocks, which are walked into as if their blocks were there
@@ -82,14 +95,26 @@ pub fn create(allocator: std.mem.Allocator, ground: *const Ground) !*Blocks {
     const fluid_blocks = [_][]const u8{ "water", "lava", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass" };
     var fluids: [fluid_blocks.len]u32 = undefined;
     inline for (&fluids, fluid_blocks) |*block, name| block.* = Registry.block_state_to_block[@field(Registry, "block_" ++ name ++ "_default_state")];
-    for (state_shapes, 0..) |*shape, state| {
-        if (std.mem.indexOfScalar(u32, &fluids, Registry.block_state_to_block[state]) != null) shape.* = solid;
+    // Leaves, a tree's canopy, and magma, which burns.
+    const loose_blocks = [_][]const u8{ "oak_leaves", "spruce_leaves", "birch_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves", "cherry_leaves", "pale_oak_leaves", "azalea_leaves", "flowering_azalea_leaves", "magma_block" };
+    var loose: [loose_blocks.len]u32 = undefined;
+    inline for (&loose, loose_blocks) |*block, name| block.* = Registry.block_state_to_block[@field(Registry, "block_" ++ name ++ "_default_state")];
+    const firm_states = try allocator.alloc(bool, state_shapes.len);
+    errdefer allocator.free(firm_states);
+    for (state_shapes, firm_states, 0..) |*shape, *firm, state| {
+        const block = Registry.block_state_to_block[state];
+        const fluid = std.mem.indexOfScalar(u32, &fluids, block) != null;
+        firm.* = !fluid and std.mem.indexOfScalar(u32, &loose, block) == null and shape.* == solid;
+        if (fluid) shape.* = solid;
     }
     self.* = .{
         .shapes = undefined,
         .stored = @splat(.init(false)),
         .tops = undefined,
+        .top_states = undefined,
+        .spots = undefined,
         .state_shapes = state_shapes,
+        .firm_states = firm_states,
         .empty = Registry.block_state_collision_shape[Registry.block_air_default_state],
         .solid = solid,
         .ground = ground,
@@ -99,6 +124,7 @@ pub fn create(allocator: std.mem.Allocator, ground: *const Ground) !*Blocks {
 
 pub fn destroy(self: *Blocks, allocator: std.mem.Allocator) void {
     allocator.free(self.state_shapes);
+    allocator.free(self.firm_states);
     allocator.destroy(self);
 }
 
@@ -133,12 +159,16 @@ pub fn store(self: *Blocks, chunk_x: i32, chunk_z: i32, packet: []const u8) !voi
     }
     var reader: farm.Bytes = .{ .bytes = try body.take(try body.varint()) };
     var states: [section_blocks]u32 = undefined;
+    @memset(&self.top_states[index], Registry.block_air_default_state);
     for (0..sections) |section| {
         // Blocks that are not air, then blocks holding fluid.
         _ = try reader.take(4);
         try farm.readContainer(&reader, &states, section_blocks);
         try farm.readContainer(&reader, null, 64);
-        for (self.shapes[index][section * section_blocks ..][0..section_blocks], states) |*shape, state| shape.* = try self.shapeOf(state);
+        for (self.shapes[index][section * section_blocks ..][0..section_blocks], states, 0..) |*shape, state, at| {
+            shape.* = try self.shapeOf(state);
+            if (shape.* != self.empty) self.top_states[index][at % 256] = state;
+        }
     }
     for (&self.tops[index], 0..) |*column_top, column| column_top.* = self.columnTop(index, column);
     self.stored[index].store(true, .release);
@@ -173,6 +203,66 @@ pub fn spot(self: *const Blocks, x: f64, z: f64) ?f64 {
     const index = chunkIndex(block_x >> 4, block_z >> 4) orelse return null;
     if (!self.stored[index].load(.acquire)) return null;
     return self.tops[index][@intCast((block_z & 15) * 16 + (block_x & 15))];
+}
+
+/// Where a player stands in the middle of the column at x and z as its chunk came, and whether
+/// it stands there still as on firm ground, or null where the chunk is not kept.
+pub fn stand(self: *const Blocks, x: f64, z: f64) ?struct { y: f64, firm: bool } {
+    const block_x: i32 = @intFromFloat(@floor(x));
+    const block_z: i32 = @intFromFloat(@floor(z));
+    const index = chunkIndex(block_x >> 4, block_z >> 4) orelse return null;
+    if (!self.stored[index].load(.acquire)) return null;
+    const column: usize = @intCast((block_z & 15) * 16 + (block_x & 15));
+    return .{ .y = self.tops[index][column], .firm = self.firm_states[self.top_states[index][column]] };
+}
+
+pub const Spot = struct { at: [3]f64, firm: bool };
+/// As many spots as there is room for players standing still.
+pub const spot_room = 2048;
+
+/// Where the bot of the index stands still near the origin, or null until the chunks it takes to
+/// know are kept: a spot each `spacing` blocks from the next on a square spiral out from the
+/// origin, those on firm ground in the order the spiral reaches them, then the rest, which bots
+/// hover over. A spot is on the first column on firm ground of the square of `spacing` it
+/// starts, so no two bots stand on one. The same on every server, as it is from the terrain as
+/// it came, and laid out as far as asked once, as bots moved near the origin bring the chunks
+/// further out.
+pub fn standSpot(self: *Blocks, index: usize, spacing: comptime_int) ?Spot {
+    std.debug.assert(index < spot_room);
+    if (index < self.spot_count.load(.acquire)) return self.spots[index];
+    while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    defer self.lock.unlock();
+    var count = self.spot_count.load(.monotonic);
+    defer self.spot_count.store(count, .release);
+    while (count <= index) : (self.spot_next +%= 1) {
+        const at = @import("config.zig").spotPosition(self.spot_next, .{ 0.5, 0, 0.5 }, spacing);
+        if (@max(@abs(at[0]), @abs(at[2])) + spacing > radius * 16) {
+            // Past the last spot here, as many as there is room for, the spiral starts again for
+            // the spots off firm ground.
+            std.debug.assert(self.spot_firm);
+            self.spot_firm = false;
+            self.spot_next = std.math.maxInt(usize);
+            continue;
+        }
+        const chunk = chunkIndex(@as(i32, @intFromFloat(@floor(at[0]))) >> 4, @as(i32, @intFromFloat(@floor(at[2]))) >> 4).?;
+        if (!self.stored[chunk].load(.acquire)) return null;
+        const found: ?Spot = square: for (0..spacing) |dz| {
+            for (0..spacing) |dx| {
+                const x = at[0] + @as(f64, @floatFromInt(dx));
+                const z = at[2] + @as(f64, @floatFromInt(dz));
+                const ground = self.stand(x, z).?;
+                if (ground.firm) break :square .{ .at = .{ x, ground.y, z }, .firm = true };
+            }
+        } else null;
+        if (self.spot_firm) {
+            self.spots[count] = found orelse continue;
+        } else {
+            if (found != null) continue;
+            self.spots[count] = .{ .at = .{ at[0], self.stand(at[0], at[2]).?.y, at[2] }, .firm = false };
+        }
+        count += 1;
+    }
+    return self.spots[index];
 }
 
 /// The block at the position is now `state`, if its chunk is kept.
@@ -308,6 +398,66 @@ pub fn collide(self: *const Blocks, box: Box, movement: [3]f64, on_ground: bool)
 /// not known.
 pub fn drop(self: *const Blocks, box: Box, limit: f64) ?f64 {
     return -(self.clip(box, 1, -limit) orelse return null);
+}
+
+test "a player stands still on whole blocks, not on fluids, leaves or part of a block" {
+    const ground = try std.testing.allocator.create(Ground);
+    defer std.testing.allocator.destroy(ground);
+    ground.* = .{};
+    const blocks = try create(std.testing.allocator, ground);
+    defer blocks.destroy(std.testing.allocator);
+    for ([_]u32{ Registry.block_stone_default_state, Registry.block_grass_block_default_state, Registry.block_sand_default_state }) |state| {
+        try std.testing.expect(blocks.firm_states[state]);
+    }
+    for ([_]u32{ Registry.block_water_default_state, Registry.block_lava_default_state, Registry.block_oak_leaves_default_state, Registry.block_oak_slab_default_state, Registry.block_kelp_default_state }) |state| {
+        try std.testing.expect(!blocks.firm_states[state]);
+    }
+    const index = chunkIndex(0, 0).?;
+    @memset(&blocks.tops[index], 64);
+    @memset(&blocks.top_states[index], Registry.block_grass_block_default_state);
+    blocks.top_states[index][3 * 16 + 5] = Registry.block_water_default_state;
+    blocks.stored[index].store(true, .release);
+    try std.testing.expect(blocks.stand(0.5, 0.5).?.firm);
+    try std.testing.expect(!blocks.stand(5.5, 3.5).?.firm);
+    try std.testing.expectEqual(@as(f64, 64), blocks.stand(5.5, 3.5).?.y);
+    try std.testing.expectEqual(null, blocks.stand(90.5, 0.5));
+    try std.testing.expect(blocks.standSpot(0, 2).?.firm);
+    try std.testing.expectEqual(null, blocks.standSpot(100, 2));
+}
+
+test "bots standing still take the spots on firm ground first, then hover over the rest" {
+    const ground = try std.testing.allocator.create(Ground);
+    defer std.testing.allocator.destroy(ground);
+    ground.* = .{};
+    const blocks = try create(std.testing.allocator, ground);
+    defer blocks.destroy(std.testing.allocator);
+    for (0..chunks) |index| {
+        @memset(&blocks.tops[index], 64);
+        @memset(&blocks.top_states[index], Registry.block_grass_block_default_state);
+        blocks.stored[index].store(true, .release);
+    }
+    // Water over the first spot's square, and leaves over all but its last column of the second.
+    const origin = chunkIndex(0, 0).?;
+    for ([_]usize{ 0, 1, 16, 17 }) |column| blocks.top_states[origin][column] = Registry.block_water_default_state;
+    const second = @import("config.zig").spotPosition(1, .{ 0.5, 0, 0.5 }, 2);
+    try std.testing.expectEqual(@as(f64, 2.5), second[0]);
+    try std.testing.expectEqual(@as(f64, 0.5), second[2]);
+    for ([_]usize{ 2, 3, 18 }) |column| blocks.top_states[origin][column] = Registry.block_oak_leaves_default_state;
+    blocks.tops[origin][19] = 65;
+    try std.testing.expectEqual(Spot{ .at = .{ 3.5, 65, 1.5 }, .firm = true }, blocks.standSpot(0, 2).?);
+    const third = @import("config.zig").spotPosition(2, .{ 0.5, 0, 0.5 }, 2);
+    try std.testing.expectEqual(Spot{ .at = .{ third[0], 64, third[2] }, .firm = true }, blocks.standSpot(1, 2).?);
+    for (0..spot_room) |index| {
+        const stand_spot = blocks.standSpot(index, 2).?;
+        try std.testing.expect(stand_spot.firm and !(stand_spot.at[0] == 0.5 and stand_spot.at[2] == 0.5));
+    }
+    // With water everywhere, every bot hovers, at its spot on the spiral.
+    blocks.spot_count.store(0, .release);
+    blocks.spot_next = 0;
+    blocks.spot_firm = true;
+    for (0..chunks) |index| @memset(&blocks.top_states[index], Registry.block_water_default_state);
+    try std.testing.expectEqual(Spot{ .at = .{ 0.5, 64, 0.5 }, .firm = false }, blocks.standSpot(0, 2).?);
+    try std.testing.expectEqual(Spot{ .at = .{ third[0], 64, third[2] }, .firm = false }, blocks.standSpot(2, 2).?);
 }
 
 test "a player walks into no block, steps up a slab but onto no block or fence, and lands" {

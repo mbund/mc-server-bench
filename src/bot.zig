@@ -152,8 +152,11 @@ pub const Ground = struct {
     lock: std.atomic.Mutex = .unlocked,
     /// The cells claimed for bots' blocks, each in its slot, as many slots again as bots and more.
     marks: [mark_slots]std.atomic.Value(u64) = @splat(.init(no_mark)),
-    /// The blocks around the origin, which wandering bots collide with.
+    /// The blocks around the origin, which bots standing still stand on and wandering bots
+    /// collide with.
     blocks: ?*Blocks = null,
+    /// Whether bots collide with the blocks, which then follow every block change.
+    collide: bool = false,
 
     fn key(x: i32, z: i32) u64 {
         return @as(u64, @as(u32, @bitCast(x))) << 32 | @as(u32, @bitCast(z));
@@ -553,6 +556,8 @@ pub const Bot = struct {
     unconfirmed_ticks: u8 = 0,
     /// Moved by the server to where its scenario starts.
     placed: bool = false,
+    /// Stepped from where it was moved, as a player does, before going back.
+    stepped: bool = false,
     /// The chunks the bot has loaded, as the server sent and unloaded them, and whether it
     /// waits to hold the whole view around where it was moved.
     loaded: ChunkSet = .{},
@@ -967,7 +972,7 @@ pub const Bot = struct {
 
     fn collides(self: *const Bot) bool {
         const ground = self.ground orelse return false;
-        return ground.blocks != null;
+        return ground.collide;
     }
 
     /// Whether the chunk whose packet the reader is at is one of the blocks bots collide with,
@@ -2234,7 +2239,8 @@ pub const Swarm = struct {
             .ground = if (config.kind != .warp) ground: {
                 const ground = try allocator.create(Ground);
                 ground.* = .{};
-                if (config.kind == .wander) ground.blocks = try Blocks.create(allocator, ground);
+                if (scenario.standsOnGround(config.kind)) ground.blocks = try Blocks.create(allocator, ground);
+                ground.collide = config.kind == .wander;
                 break :ground ground;
             } else null,
         };
