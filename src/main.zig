@@ -8,6 +8,7 @@ const bot = @import("bot.zig");
 const scenario = @import("scenario.zig");
 const farm = @import("farm.zig");
 const tnt = @import("tnt.zig");
+const land = @import("land.zig");
 const items_module = @import("items.zig");
 const server_module = @import("server.zig");
 const process = @import("process.zig");
@@ -420,6 +421,9 @@ pub const Result = struct {
     arrival_view_s: f64 = 0,
     arrival_view_max_s: f64 = 0,
     settle_s: f64 = 0,
+    /// Whether the land around players ticks, checked once the window ended, in the scenarios that
+    /// spread players out: none checked in the others.
+    land: land.Land.Result = .{},
     travel_s: f64 = 0,
     window: Window = .{},
     peak_rss_mb: f64 = 0,
@@ -1313,6 +1317,11 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     result.bots = summarize(swarm);
     result.total_received_mb = megabytes(swarm.total(.bytes_in));
     result.peak_rss_mb = window.rss_mb_max;
+    if (land.distance(scenario_kind)) |chunks| {
+        run.phase = "land";
+        result.land = try server.checkLand(swarm, swarm.bots[0..players], chunks);
+        if (result.land.ticking != result.land.checked) try problems.append(allocator, try std.fmt.allocPrint(allocator, "land ticking around {d} of {d} checked players: of {d} sand set {d} chunks out, {d} shown and {d} fell", .{ result.land.ticking, result.land.checked, result.land.cells, chunks, result.land.shown, result.land.fell }));
+    }
     try check(allocator, swarm, scenario_kind, &problems);
     result.problems = problems.items;
 
@@ -1353,6 +1362,8 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         "the server set off none of its TNT"
     else if (viewless != 0)
         try std.fmt.allocPrint(allocator, "{d} {s} no full view", .{ viewless, if (viewless == 1) "player had" else "players had" })
+    else if (result.land.ticking != result.land.checked)
+        try std.fmt.allocPrint(allocator, "land ticking around {d} of {d} checked players", .{ result.land.ticking, result.land.checked })
     else if (corrections != 0)
         try std.fmt.allocPrint(allocator, "players moved back {d} times", .{corrections})
     else

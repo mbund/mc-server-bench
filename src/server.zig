@@ -9,6 +9,7 @@ const process = @import("process.zig");
 const farm = @import("farm.zig");
 const items = @import("items.zig");
 const tnt = @import("tnt.zig");
+const land = @import("land.zig");
 const bot = @import("bot.zig");
 
 pub const Kind = enum {
@@ -338,6 +339,23 @@ pub const Server = struct {
             try self.io.sleep(.fromMilliseconds(5), .awake);
         }
         return true;
+    }
+
+    /// Sets sand in the air around the players a step checks, `chunks` chunks out from each, and
+    /// waits for the bots to see it fall, which it does within two ticks where the land ticks.
+    pub fn checkLand(self: *Server, swarm: *bot.Swarm, players: []bot.Bot, chunks: i32) !land.Land.Result {
+        var buffer: [96]u8 = undefined;
+        // Every cell is looked for before the first is set.
+        for (0..land.checked(players.len)) |index| {
+            for (land.cells(index, players[land.player(index, players.len)].position, chunks)) |at| swarm.land.add(at);
+        }
+        for (swarm.land.list[0..swarm.land.count.load(.acquire)]) |*cell| try self.console(try fillCommand(&buffer, cell.at, cell.at, land.block));
+        const started = now();
+        while (!swarm.land.done() and now() - started < land.patience_s * std.time.ns_per_s) {
+            if (self.exited.load(.acquire)) return error.ServerExited;
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return swarm.land.finish();
     }
 
     /// Summons the cows from `from` up to `to` around a player, through the console as an operator

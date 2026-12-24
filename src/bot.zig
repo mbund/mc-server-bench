@@ -13,6 +13,7 @@ const tnt = @import("tnt.zig");
 const cfb8 = @import("cfb8.zig");
 const inflate = @import("inflate.zig");
 const Blocks = @import("blocks.zig");
+const Land = @import("land.zig").Land;
 
 pub const Version = protocols.version(@import("config.zig").minecraft);
 const Protocol = Version.Protocol;
@@ -1271,7 +1272,7 @@ pub const Bot = struct {
         } else if (isBlockChange(id)) {
             self.counters.add(.block_changes, 1);
             // One read only in part, as what it waits for began after it came, holds none of it.
-            if (self.watchesBlocks(worker) or self.collides()) self.sawBlocks(&worker.swarm.watches, id == In.packetId(.block_update), reader) catch |err| if (err != error.Truncated) return err;
+            if (self.watchesBlocks(worker) or self.collides()) self.sawBlocks(worker.swarm, id == In.packetId(.block_update), reader) catch |err| if (err != error.Truncated) return err;
         } else if (id == In.packetId(.start_configuration)) {
             var packet: Packet = .init(&buffer, Out.packetId(.configuration_acknowledged));
             try self.queue(packet.bytes());
@@ -1568,9 +1569,9 @@ pub const Bot = struct {
     }
 
     /// Whether the bot reads block changes whole: while it waits to see its own blocks, or the
-    /// bench waits to see blocks set.
+    /// bench waits to see blocks set or fall.
     fn watchesBlocks(self: *const Bot, worker: *const Worker) bool {
-        return self.mark_count != 0 or !worker.swarm.watches.done();
+        return self.mark_count != 0 or !worker.swarm.watches.done() or !worker.swarm.land.done();
     }
 
     /// What the bot was told of a block, which may be one it placed, on the air it clicked or on
@@ -1586,13 +1587,15 @@ pub const Bot = struct {
         }
     }
 
-    /// Tells the watches and the bot itself what a block update or a section's block updates set.
-    fn sawBlocks(self: *Bot, watches: *Watches, single: bool, reader: *Reader) !void {
+    /// Tells the watches, the land check and the bot itself what a block update or a section's block
+    /// updates set.
+    fn sawBlocks(self: *Bot, swarm: *Swarm, single: bool, reader: *Reader) !void {
         if (single) {
             const packed_position: i64 = @bitCast(try reader.int(u64));
             const position: [3]i32 = .{ @intCast(packed_position >> 38), @intCast(packed_position << 52 >> 52), @intCast(packed_position << 26 >> 38) };
             const state: u32 = @intCast(try reader.varint());
-            watches.saw(position, state);
+            swarm.watches.saw(position, state);
+            swarm.land.saw(position, state);
             if (self.ground) |ground| if (ground.blocks) |blocks| blocks.set(position, state);
             return self.sawBlock(position, state);
         }
@@ -1603,7 +1606,8 @@ pub const Bot = struct {
             const entry = try reader.varlong();
             const position: [3]i32 = .{ base[0] + @as(i32, @intCast(entry >> 8 & 15)), base[1] + @as(i32, @intCast(entry & 15)), base[2] + @as(i32, @intCast(entry >> 4 & 15)) };
             const state: u32 = @intCast(entry >> 12);
-            watches.saw(position, state);
+            swarm.watches.saw(position, state);
+            swarm.land.saw(position, state);
             if (self.ground) |ground| if (ground.blocks) |blocks| blocks.set(position, state);
             try self.sawBlock(position, state);
         }
@@ -2225,6 +2229,8 @@ pub const Swarm = struct {
     ground: ?*Ground = null,
     /// Blocks the bench waits for the bots to see set.
     watches: Watches = .{},
+    /// Sand the bench waits for the bots to see fall, where it checks that land ticks.
+    land: Land = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, bots: usize, threads: usize) !*Swarm {
         assert(bots > 0 and threads > 0);

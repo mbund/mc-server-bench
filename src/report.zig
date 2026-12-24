@@ -88,6 +88,11 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, ch
         \\  cache, are left out, the same for every server.
         \\- **Disk MB** is what the server wrote in the measured window, and **World MB** its world
         \\  on disk afterwards, caches included.
+        \\- **Land ticking**, where players are spread out, is how many of up to 16 checked players,
+        \\  the first and the last to join among them, had land that ticks around them once a step was
+        \\  measured. Sand is set high in the air four ways round each, 7 chunks out from those who
+        \\  stand still and 4 from those who fly, and must be seen to fall, as its own scheduled tick
+        \\  makes it on every server two ticks later. A step where any stays is not held.
         \\- **Problems** counts what went wrong in the run. A row with any comes after every row with
         \\  none, its numbers kept. **incomplete:** marks a run where the server left part of the
         \\  scenario's work undone, as cane not grown or cows not seen, so its numbers measure less.
@@ -324,7 +329,7 @@ fn problemsOf(run: Object) []const std.json.Value {
 /// grow, cows, items or players not seen, a view, a spot or a first chunk not reached, edits not
 /// shown. Its number then measures less work than the others', which ranks it after them.
 fn undone(problem: []const u8) bool {
-    const markers = [_][]const u8{ "cane grew three tall", "the player saw ", "other players", "reached its spot", "full view", "held its view", "first chunk within", "while exploring", "edits acknowledged", "saw no block change" };
+    const markers = [_][]const u8{ "cane grew three tall", "the player saw ", "other players", "reached its spot", "full view", "held its view", "first chunk within", "while exploring", "edits acknowledged", "saw no block change", "land ticking around" };
     for (markers) |marker| if (std.mem.indexOf(u8, problem, marker) != null) return true;
     return false;
 }
@@ -523,6 +528,15 @@ fn table(allocator: std.mem.Allocator, writer: *std.Io.Writer, runs: []const Obj
         });
     }
     try writer.writeByte('\n');
+    // Whether the land ticked, where it was checked: none in results from before it was.
+    var checked = false;
+    for (rows.items) |row| {
+        const players_checked = number(row.run, &.{ "land", "checked" });
+        if (players_checked == 0) continue;
+        try writer.print("{s} {s} {d:.0} of {d:.0}", .{ if (checked) "," else "**Land ticking** around the players checked:", try rowName(allocator, row.server, terrain, row.repeat, repeated.len > 1), number(row.run, &.{ "land", "ticking" }), players_checked });
+        checked = true;
+    }
+    if (checked) try writer.writeAll(".\n\n");
     // A join burst's own timings, from the moment its players all connected, each the median of
     // the step's bursts.
     if (kind == .@"join-burst") {
