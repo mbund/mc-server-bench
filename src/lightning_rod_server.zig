@@ -90,52 +90,7 @@ const Console = struct {
         spawn: *vanilla.Spawn,
         tick_rate: *lightning_rod.TickRate,
         metrics: *lightning_rod.metrics.Registry,
-        streaming: *Streaming,
     };
-
-    fn counted(self: *Console, name: []const u8) u64 {
-        return if (self.deps.metrics.find(name)) |found| found.value else 0;
-    }
-
-    /// Measuring only, once a second: the slots columns are asked for in, those nobody wants any
-    /// more, those not answered yet and the age of the oldest of these, in ticks.
-    fn logSlots(self: *Console) void {
-        const choosing = &self.deps.streaming.choosing;
-        if (choosing.tick % 20 != 0) return;
-        var taken: usize = 0;
-        var unwanted: usize = 0;
-        var asked: usize = 0;
-        var oldest: u64 = 0;
-        var oldest_slot: ?usize = null;
-        for (choosing.slots[0..choosing.slots_used], choosing.needed[0..choosing.slots_used], 0..) |entry, *needed, slot| {
-            if (entry.row == std.math.maxInt(u32)) continue;
-            taken += 1;
-            unwanted += @intFromBool(!needed.load(.acquire));
-            if (entry.landed) continue;
-            asked += 1;
-            const age = choosing.tick -| entry.asked;
-            if (oldest_slot != null and age <= oldest) continue;
-            oldest = age;
-            oldest_slot = slot;
-        }
-        var sent: usize = 0;
-        var empty_handed: usize = 0;
-        for (choosing.delivered, choosing.places) |count, place| {
-            sent += count;
-            empty_handed += @intFromBool(place != null and count == 0);
-        }
-        std.log.info("event=slots tick={d} taken={d} of={d} unwanted={d} asked={d} oldest_ticks={d} held_by_players={d} players_with_none={d} reads={d} misses={d} frames_kept={d} steps={d}", .{ choosing.tick, taken, choosing.slots.len, unwanted, asked, oldest, sent, empty_handed, self.counted("preparing.reads"), self.counted("preparing.misses"), self.counted("lighting.tile.kept"), if (self.deps.metrics.find("preparing.cpu")) |timed| timed.count else 0 });
-        // Read beside the terrain thread, so it may name where the ask just was.
-        const slot = oldest_slot orelse return;
-        const preparing = &self.deps.streaming.preparing;
-        var where: []const u8 = "to_be_read";
-        for (preparing.parked[0..preparing.parked_count]) |entry| {
-            if (entry.ask.slot != slot) continue;
-            where = if (entry.memory) "light_in_memory" else if (entry.generating != null) "tile_generating" else "tile";
-        }
-        const entry = choosing.slots[slot];
-        std.log.info("event=oldest_ask tick={d} age={d} x={d} z={d} wanted={} where={s}", .{ choosing.tick, oldest, entry.column.x, entry.column.z, choosing.needed[slot].load(.acquire), where });
-    }
 
     /// Ticks a `tick query` answers over, as vanilla keeps.
     const tick_samples = 100;
@@ -174,7 +129,6 @@ const Console = struct {
     }
 
     pub fn tick(self: *Console) !void {
-        self.logSlots();
         // The host times a tick once it ended, so each tick reads the one before it.
         if (self.deps.metrics.find("server.tick")) |timed| if (timed.count > self.ticks_timed) {
             self.tick_ns[timed.count % tick_samples] = timed.value;
