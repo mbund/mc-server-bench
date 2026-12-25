@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "protocols", .module = protocols },
             .{ .name = "lightning_rod", .module = b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).module("lightning_rod") },
-            .{ .name = "profile", .module = b.dependency("lightning_rod_linux", .{ .target = target, .optimize = optimize }).module("lightning_rod_linux") },
+            .{ .name = "profile", .module = b.dependency("lightning_rod_server", .{ .target = target, .optimize = optimize }).module("lightning_rod_server") },
             .{ .name = "lightning_rod_vanilla_1_21_6", .module = b.dependency("lightning_rod_vanilla_1_21_6", .{ .target = target, .optimize = optimize }).module("lightning_rod_vanilla_1_21_6") },
             .{ .name = "sessions", .module = b.dependency("sessions", .{ .target = target, .optimize = optimize }).module("sessions") },
             .{ .name = "chunks", .module = b.dependency("chunks", .{ .target = target, .optimize = optimize }).module("chunks") },

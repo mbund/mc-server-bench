@@ -10,7 +10,7 @@
         .minecraft_packets = .{ .path = "servers/lightning-rod/minecraft_packets" },
         .minecraft_java = .{ .path = "servers/lightning-rod/minecraft_java" },
         .lightning_rod = .{ .path = "servers/lightning-rod" },
-        .lightning_rod_linux = .{ .path = "servers/lightning-rod/linux" },
+        .lightning_rod_server = .{ .path = "servers/lightning-rod/server" },
         .lightning_rod_vanilla_1_21_6 = .{ .path = "servers/lightning-rod/vanilla" },
         .sessions = .{ .path = "servers/lightning-rod/sessions" },
         .chunks = .{ .path = "servers/lightning-rod/chunks" },
