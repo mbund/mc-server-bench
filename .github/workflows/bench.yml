@@ -90,10 +90,12 @@ jobs:
           merge-multiple: true
       - run: lscpu && lsblk && df -h .
       - run: scenarios/compare-builds.sh tnt-chain e6502471 bf905aff 1c97a8e7
+      - if: ${{ !cancelled() }}
+        run: scenarios/compare-builds.sh item-loop e6502471 bf905aff 1c97a8e7
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: compare-tnt-chain
+          name: compare-builds
           path: |
             runs/compare/*/results.jsonl
             runs/compare/**/server.log

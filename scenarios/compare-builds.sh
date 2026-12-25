@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs a scenario on Lightning Rod alone with several builds of it, each unpacked from
 # builds/<name>.tar.gz, in turn on this machine: three rounds, each starting with another build, so
-# none always runs first. Each run's results and logs go to runs/compare/<number>-<name>.
+# none always runs first. Each run's results and logs go to runs/compare/<scenario>-<number>-<name>.
 # Usage: scenarios/compare-builds.sh <scenario> <build> <build> <build>
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,6 +19,6 @@ for round in "${!builds[@]}"; do
     # A build reads only a world its own importer made.
     ./setup.sh import-flat
     MC_SERVER_BENCH_BUILT=1 "scenarios/$scenario.sh" --terrain=flat --repeat="$number" lightning-rod
-    mv runs/standard "runs/compare/$number-$name"
+    mv runs/standard "runs/compare/$scenario-$number-$name"
   done
 done
