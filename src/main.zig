@@ -294,7 +294,47 @@ pub const Sample = struct {
     game_time: u64,
     playing: usize,
     chunks: u64,
+    /// Measuring only, all since the start: each thread's time on a CPU and ready but kept off
+    /// one, and what the bots were sent by kind.
+    ran: []const ThreadRan = &.{},
+    packets: []const SentKind = &.{},
 };
+
+pub const ThreadRan = struct { id: u32, name: []const u8, cpu_ms: f64, wait_ms: f64 };
+pub const SentKind = struct { name: []const u8, count: u64, wire: u64, decoded: u64 };
+
+fn threadsRan(allocator: std.mem.Allocator, io: std.Io, pid: linux.pid_t) ![]const ThreadRan {
+    const threads = try threadTimes(allocator, io, pid);
+    var list: std.ArrayList(ThreadRan) = .empty;
+    for (threads) |thread| {
+        var buffer: [128]u8 = undefined;
+        const text = process.readProc(try std.fmt.allocPrintSentinel(allocator, "/proc/{d}/task/{d}/schedstat", .{ pid, thread.id }, 0), &buffer) catch continue;
+        var fields = std.mem.tokenizeAny(u8, text, " \n");
+        const ran = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+        const waited = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
+        try list.append(allocator, .{ .id = thread.id, .name = thread.name, .cpu_ms = @as(f64, @floatFromInt(ran)) / std.time.ns_per_ms, .wait_ms = @as(f64, @floatFromInt(waited)) / std.time.ns_per_ms });
+    }
+    return list.items;
+}
+
+/// Read beside the bots that count them, so a kind may be a packet behind.
+fn sentKinds(allocator: std.mem.Allocator, swarm: *bot.Swarm) ![]const SentKind {
+    var list: std.ArrayList(SentKind) = .empty;
+    for (0..256) |id| {
+        var sent: SentKind = .{ .name = "", .count = 0, .wire = 0, .decoded = 0 };
+        for (swarm.workers) |*each| {
+            if (id >= each.play.len) continue;
+            const kind = &each.play[id];
+            sent.count += @atomicLoad(@TypeOf(kind.count), &kind.count, .monotonic);
+            sent.wire += @atomicLoad(@TypeOf(kind.wire_bytes), &kind.wire_bytes, .monotonic);
+            sent.decoded += @atomicLoad(@TypeOf(kind.decoded_bytes), &kind.decoded_bytes, .monotonic);
+        }
+        if (sent.count == 0) continue;
+        sent.name = bot.playPacketName(id);
+        try list.append(allocator, sent);
+    }
+    return list.items;
+}
 
 /// The server's own tick times over the window, from the tick reports its console answered:
 /// wall time from a tick's start to its end. The mean is the reports' mean, as each covers the
@@ -697,6 +737,8 @@ const Run = struct {
             .game_time = game_time,
             .playing = self.swarm.count(.play),
             .chunks = self.swarm.total(.chunks),
+            .ran = try threadsRan(self.allocator, self.io, self.server.pid),
+            .packets = try sentKinds(self.allocator, self.swarm),
         });
         const held = megabytes(taken.rss_bytes);
         if (held > self.memory_limit_mb) self.memory_over_mb = held;

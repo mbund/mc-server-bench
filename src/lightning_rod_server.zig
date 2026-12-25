@@ -67,6 +67,9 @@ pub fn main(init: std.process.Init) !void {
         },
         .startup = startup,
         .storage_path = config.world,
+        // Measuring only: every metric once a second, beside the server's log.
+        .metrics = .{ .capacity = 512, .detailed_timers = true },
+        .metrics_export = .{ .directory = "." },
     }, .{});
 }
 
