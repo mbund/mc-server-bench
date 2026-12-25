@@ -718,11 +718,13 @@ fn preparePaper(allocator: std.mem.Allocator, io: std.Io, options: Options) !voi
     //   which the view distance caps at 128. Items and players already go as far as vanilla's.
     // - An entity pushes at most 8 others a tick, where vanilla pushes every one it touches.
     // - A chunk no one holds stays loaded 10 seconds longer than vanilla keeps it.
+    // - At most 100 TNT tick in a world each tick, where vanilla ticks all of it. -1 lifts that.
     // Everything else Paper changes keeps vanilla's simulation, and the settings left out keep
     // their defaults.
     try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ options.directory, "spigot.yml" }), .data =
         \\world-settings:
         \\  default:
+        \\    max-tnt-per-tick: -1
         \\    entity-activation-range:
         \\      animals: 0
         \\      monsters: 0
