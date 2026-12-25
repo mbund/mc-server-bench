@@ -227,6 +227,8 @@ pub const Server = struct {
     options: Options,
     child: std.process.Child,
     pid: linux.pid_t,
+    /// When its process was started, its world laid out and on disk.
+    launched_ns: u64,
     log: std.Io.File,
     reader: ?std.Thread = null,
     exited: std.atomic.Value(bool) = .init(false),
@@ -249,6 +251,12 @@ pub const Server = struct {
         var full: std.ArrayList([]const u8) = .empty;
         try full.appendSlice(allocator, &.{ "sh", "-c", "exec setpriv --pdeathsig KILL taskset -c \"$0\" \"$@\" 2>&1", options.cpus });
         try full.appendSlice(allocator, argv);
+        // The world just copied, and whatever the machine wrote before it, reach the disk first, so
+        // no server shares the disk with them as it starts.
+        const laid_out_ns = now();
+        linux.sync();
+        const launched_ns = now();
+        std.log.info("{s}: {d:.1} s until the disk had everything", .{ @tagName(options.kind), @as(f64, @floatFromInt(launched_ns - laid_out_ns)) / std.time.ns_per_s });
         const child = try std.process.spawn(io, .{
             .argv = full.items,
             .cwd = .{ .path = options.directory },
@@ -257,7 +265,7 @@ pub const Server = struct {
             .stderr = .inherit,
         });
         const self = try allocator.create(Server);
-        self.* = .{ .io = io, .options = options, .child = child, .pid = child.id orelse return error.ProcessIdUnavailable, .log = log };
+        self.* = .{ .io = io, .options = options, .child = child, .pid = child.id orelse return error.ProcessIdUnavailable, .launched_ns = launched_ns, .log = log };
         self.reader = try std.Thread.spawn(.{}, readOutput, .{self});
         return self;
     }
