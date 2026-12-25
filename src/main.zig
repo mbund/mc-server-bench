@@ -286,6 +286,9 @@ pub const Sample = struct {
     threads: u64,
     disk_read_mb: f64,
     disk_write_mb: f64,
+    /// What the whole machine has yet to write to disk, and what it is writing now.
+    machine_dirty_mb: f64,
+    machine_writeback_mb: f64,
     received_mb: f64,
     sent_mb: f64,
     game_time: u64,
@@ -677,6 +680,7 @@ const Run = struct {
     fn sample(self: *Run) !void {
         self.last_sample_ns = now();
         const taken = try process.sample(self.server.pid);
+        const unwritten = try process.unwritten();
         const game_time, _ = self.swarm.gameTime();
         try self.samples.append(self.allocator, .{
             .t_s = seconds(self.last_sample_ns - self.started_ns),
@@ -686,6 +690,8 @@ const Run = struct {
             .threads = taken.threads,
             .disk_read_mb = megabytes(taken.disk_read_bytes),
             .disk_write_mb = megabytes(taken.disk_write_bytes),
+            .machine_dirty_mb = megabytes(unwritten.dirty_bytes),
+            .machine_writeback_mb = megabytes(unwritten.writeback_bytes),
             .received_mb = megabytes(self.swarm.total(.bytes_in)),
             .sent_mb = megabytes(self.swarm.total(.bytes_out)),
             .game_time = game_time,
@@ -817,7 +823,6 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
     var base = try blank(allocator, io, root, settings, kind, scenario_kind, host);
 
     if (bot.probe(config.port)) return error.PortInUse;
-    const launched = now();
     const server = try Server.start(allocator, io, .{
         .kind = kind,
         .root = root,
@@ -829,6 +834,7 @@ fn measureStretch(allocator: std.mem.Allocator, io: std.Io, root: []const u8, se
         .java_heap_mb = settings.java_heap_mb,
         .terrain = settings.terrain,
     });
+    const launched = server.launched_ns;
     var stopped = false;
     defer if (!stopped) {
         _ = server.stop(10) catch {};
@@ -983,7 +989,6 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
     }
 
     if (bot.probe(config.port)) return error.PortInUse;
-    const launched = now();
     const server = try Server.start(allocator, io, .{
         .kind = kind,
         .root = root,
@@ -996,6 +1001,7 @@ fn measureWarp(allocator: std.mem.Allocator, io: std.Io, root: []const u8, setti
         .java_heap_mb = settings.java_heap_mb,
         .terrain = settings.terrain,
     });
+    const launched = server.launched_ns;
     var stopped = false;
     defer if (!stopped) {
         _ = server.stop(10) catch {};
@@ -1157,6 +1163,8 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
     const newcomers = until - swarm.admitted;
     const opening = swarm.admitted == 0;
     const admitted_at = now();
+    // The step's samples are kept from here on, each with its phase, not the window's alone.
+    const begun = run.samples.items.len;
     swarm.admit(until);
 
     run.phase = "join";
@@ -1381,7 +1389,7 @@ fn step(allocator: std.mem.Allocator, io: std.Io, settings: Settings, run: *Run,
         try std.fmt.allocPrint(allocator, "the bots were {d:.0}% busy, too busy to measure the server", .{busy * 100})
     else
         try std.fmt.allocPrint(allocator, "the bots were {d:.0}% busy, too busy to measure the server, and {s}", .{ busy * 100, broken });
-    result.samples = run.samples.items[first..];
+    result.samples = run.samples.items[begun..];
     return result;
 }
 

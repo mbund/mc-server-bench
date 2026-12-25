@@ -80,6 +80,15 @@ pub fn readProc(path: [:0]const u8, buffer: []u8) ![]const u8 {
     return buffer[0..length];
 }
 
+/// What the whole machine has yet to write to disk, and what it is writing now.
+pub const Unwritten = struct { dirty_bytes: u64, writeback_bytes: u64 };
+
+pub fn unwritten() !Unwritten {
+    var buffer: [8192]u8 = undefined;
+    const text = try readProc("/proc/meminfo", &buffer);
+    return .{ .dirty_bytes = field(text, "Dirty:") * 1024, .writeback_bytes = field(text, "Writeback:") * 1024 };
+}
+
 /// The machine's memory in megabytes, as the kernel counts it.
 pub fn memoryMb() !u64 {
     var buffer: [8192]u8 = undefined;
