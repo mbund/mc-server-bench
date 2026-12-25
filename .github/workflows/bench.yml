@@ -10,7 +10,14 @@
 name: Benchmark
 
 on:
+  # Every scenario on every server, or only those asked for, to check a change to one server:
+  # gh workflow run bench.yml --ref <branch> -f scenario=explore -f servers=lightning-rod
   workflow_dispatch:
+    inputs:
+      scenario:
+        description: The one scenario job to run, such as explore or spread-tiled. Empty runs all.
+      servers:
+        description: The servers to run it on, separated by spaces. Empty runs all.
   push:
     branches: [main]
 
@@ -29,6 +36,8 @@ env:
   # The x86-64 levels leave AES out, and Zig takes the level as it is, so without it the harness's
   # bots and Lightning Rod encrypted in software, while the JVM and Rust's AES find it at runtime.
   MC_SERVER_BENCH_CPU: x86_64_v3+aes+vaes
+  # The servers the scenario action runs, every one when empty.
+  SERVERS: ${{ inputs.servers }}
 
 jobs:
   # The harness that generates the worlds and drives every run, and the keys of the worlds it
@@ -58,9 +67,10 @@ jobs:
           key: ${{ steps.key.outputs.key }}
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/zig
-      # Zig's compile caches, so a changed harness rebuilds only what changed since the last.
+      # Zig's compile caches, so a changed harness rebuilds only what changed since the last. Only
+      # main's runs keep a new generation, as the cache has no room for a branch's beside it.
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             /tmp/mc-server-bench-zig
@@ -81,6 +91,13 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/prune
         with:
+          key: zig-${{ steps.key.outputs.key }}
+      - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            /tmp/mc-server-bench-zig
+            ~/.cache/zig
           key: zig-${{ steps.key.outputs.key }}
       - id: worlds
         run: |
@@ -117,7 +134,7 @@ jobs:
       # Zig's compile caches from the last Lightning Rod build, so a new commit rebuilds only what
       # it changed.
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             /tmp/mc-server-bench-zig
@@ -127,7 +144,7 @@ jobs:
       # Gradle's downloads for the snapshotter that extracts every release's registries, as Maven
       # Central turns away runners that fetch them all anew too often.
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.gradle/caches
@@ -145,6 +162,20 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/prune
         with:
+          key: gradle-${{ steps.key.outputs.key }}
+      - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            /tmp/mc-server-bench-zig
+            ~/.cache/zig
+          key: zig-${{ steps.key.outputs.key }}
+      - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
           key: gradle-${{ steps.key.outputs.key }}
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
@@ -447,6 +478,7 @@ jobs:
   # Every scenario on each of its terrains on a machine of its own, every server in turn.
 
   idle-real:
+    if: ${{ !inputs.scenario || inputs.scenario == 'idle-real' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -462,6 +494,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   idle-flat:
+    if: ${{ !inputs.scenario || inputs.scenario == 'idle-flat' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -477,6 +510,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   wander-real:
+    if: ${{ !inputs.scenario || inputs.scenario == 'wander-real' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -492,6 +526,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   wander-flat:
+    if: ${{ !inputs.scenario || inputs.scenario == 'wander-flat' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -507,6 +542,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   spread-tiled:
+    if: ${{ !inputs.scenario || inputs.scenario == 'spread-tiled' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-tiled, steel-tiled]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -522,6 +558,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   spread-wide:
+    if: ${{ !inputs.scenario || inputs.scenario == 'spread-wide' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-wide, import-wide, steel-wide]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -537,6 +574,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   explore:
+    if: ${{ !inputs.scenario || inputs.scenario == 'explore' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -552,6 +590,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   build:
+    if: ${{ !inputs.scenario || inputs.scenario == 'build' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -567,6 +606,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   cows:
+    if: ${{ !inputs.scenario || inputs.scenario == 'cows' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -582,6 +622,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   items:
+    if: ${{ !inputs.scenario || inputs.scenario == 'items' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -597,6 +638,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   item-loop:
+    if: ${{ !inputs.scenario || inputs.scenario == 'item-loop' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -612,6 +654,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   join-burst:
+    if: ${{ !inputs.scenario || inputs.scenario == 'join-burst' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-real, import-real, steel-real]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -627,6 +670,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   warp:
+    if: ${{ !inputs.scenario || inputs.scenario == 'warp' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -642,6 +686,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   tnt-water:
+    if: ${{ !inputs.scenario || inputs.scenario == 'tnt-water' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
@@ -657,6 +702,7 @@ jobs:
           needs: ${{ toJSON(needs) }}
 
   tnt-chain:
+    if: ${{ !inputs.scenario || inputs.scenario == 'tnt-chain' }}
     needs: [harness, build-lightning-rod, build-pumpkin, build-steel, build-soulshale, build-java, terrain-flat, import-flat, steel-flat]
     runs-on: ubuntu-26.04
     # To publish the charts of its own report.
