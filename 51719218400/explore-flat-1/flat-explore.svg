@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1012" height="1024" viewBox="0 0 1012 1024">
+<style>
+.bg{fill:#ffffff} .grid{stroke:#d1d9e0} .axis{stroke:#818b98} .t1{fill:#1f2328} .t2{fill:#59636e} .ring{stroke:#ffffff} .limit{stroke:#cf222e} .limit-text{fill:#cf222e;font-size:11px}
+@media (prefers-color-scheme: dark){.bg{fill:#0d1117} .grid{stroke:#2f353d} .axis{stroke:#656c76} .t1{fill:#f0f6fc} .t2{fill:#9198a1} .ring{stroke:#0d1117} .limit{stroke:#f85149} .limit-text{fill:#f85149}}
+text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+.title{font-size:16px;font-weight:600} .panel{font-size:13px;font-weight:600}
+</style>
+<rect class="bg" width="100%" height="100%"/>
+<text class="t1 title" x="16" y="24">Flat terrain, explore</text>
+<line x1="16.0" y1="42" x2="34.0" y2="42" stroke="#d95926" stroke-width="2"/><circle class="ring" cx="25.0" cy="42" r="4" fill="#d95926" stroke-width="2"/><text class="t1" x="40.0" y="46">lightning-rod</text>
+<text class="t1 panel" x="16.0" y="80.0">CPU time per tick (ms, log scale)</text>
+<line class="grid" x1="68.0" y1="324.0" x2="332.0" y2="324.0" stroke-width="1"/><text class="t2" x="62.0" y="328.0" text-anchor="end">0.1</text>
+<line class="grid" x1="68.0" y1="248.7" x2="332.0" y2="248.7" stroke-width="1"/><text class="t2" x="62.0" y="252.7" text-anchor="end">1</text>
+<line class="grid" x1="68.0" y1="173.3" x2="332.0" y2="173.3" stroke-width="1"/><text class="t2" x="62.0" y="177.3" text-anchor="end">10</text>
+<line class="grid" x1="68.0" y1="98.0" x2="332.0" y2="98.0" stroke-width="1"/><text class="t2" x="62.0" y="102.0" text-anchor="end">100</text>
+<line class="axis" x1="68.0" y1="324.0" x2="332.0" y2="324.0" stroke-width="1"/>
+<text class="t2" x="68.0" y="340.0" text-anchor="middle">1</text>
+<text class="t2" x="134.0" y="340.0" text-anchor="middle">16</text>
+<text class="t2" x="200.0" y="340.0" text-anchor="middle">32</text>
+<text class="t2" x="266.0" y="340.0" text-anchor="middle">64</text>
+<text class="t2" x="332.0" y="340.0" text-anchor="middle">128</text>
+<text class="t2" x="200.0" y="356.0" text-anchor="middle">players</text>
+<line x1="68.0" y1="251.3" x2="134.0" y2="195.6" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="134.0" y1="195.6" x2="200.0" y2="181.4" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="200.0" y1="181.4" x2="266.0" y2="169.4" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="266.0" y1="169.4" x2="332.0" y2="146.5" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><circle class="ring" cx="68.0" cy="251.3" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 1 players: 0.92 ms</title></circle><circle class="ring" cx="134.0" cy="195.6" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 16 players: 5.07 ms</title></circle><circle class="ring" cx="200.0" cy="181.4" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 32 players: 7.81 ms</title></circle><circle class="ring" cx="266.0" cy="169.4" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 64 players: 11.28 ms</title></circle><circle class="ring" cx="332.0" cy="146.5" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 128 players: 22.71 ms</title></circle>
+<line x1="346.0" y1="146.5" x2="362.0" y2="146.5" stroke="#d95926" stroke-width="2"/><circle class="ring" cx="354.0" cy="146.5" r="3.5" fill="#d95926" stroke-width="1.5"/><text class="t1" x="368.0" y="150.5">lightning-rod</text>
+<text class="t1 panel" x="516.0" y="80.0">Mean tick time (mspt) (ms, log scale)</text>
+<line class="grid" x1="568.0" y1="324.0" x2="832.0" y2="324.0" stroke-width="1"/><text class="t2" x="562.0" y="328.0" text-anchor="end">0.1</text>
+<line class="grid" x1="568.0" y1="248.7" x2="832.0" y2="248.7" stroke-width="1"/><text class="t2" x="562.0" y="252.7" text-anchor="end">1</text>
+<line class="grid" x1="568.0" y1="173.3" x2="832.0" y2="173.3" stroke-width="1"/><text class="t2" x="562.0" y="177.3" text-anchor="end">10</text>
+<line class="grid" x1="568.0" y1="98.0" x2="832.0" y2="98.0" stroke-width="1"/><text class="t2" x="562.0" y="102.0" text-anchor="end">100</text>
+<line class="limit" x1="568.0" y1="120.7" x2="832.0" y2="120.7" stroke-width="1.5" stroke-dasharray="6 4"/><text class="limit-text" x="572.0" y="116.7">tick budget 50 ms</text>
+<line class="axis" x1="568.0" y1="324.0" x2="832.0" y2="324.0" stroke-width="1"/>
+<text class="t2" x="568.0" y="340.0" text-anchor="middle">1</text>
+<text class="t2" x="634.0" y="340.0" text-anchor="middle">16</text>
+<text class="t2" x="700.0" y="340.0" text-anchor="middle">32</text>
+<text class="t2" x="766.0" y="340.0" text-anchor="middle">64</text>
+<text class="t2" x="832.0" y="340.0" text-anchor="middle">128</text>
+<text class="t2" x="700.0" y="356.0" text-anchor="middle">players</text>
+<line x1="568.0" y1="288.1" x2="634.0" y2="241.4" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="634.0" y1="241.4" x2="700.0" y2="230.4" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="700.0" y1="230.4" x2="766.0" y2="198.6" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="766.0" y1="198.6" x2="832.0" y2="191.7" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><circle class="ring" cx="568.0" cy="288.1" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 1 players: 0.30 ms</title></circle><circle class="ring" cx="634.0" cy="241.4" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 16 players: 1.25 ms</title></circle><circle class="ring" cx="700.0" cy="230.4" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 32 players: 1.75 ms</title></circle><circle class="ring" cx="766.0" cy="198.6" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 64 players: 4.63 ms</title></circle><circle class="ring" cx="832.0" cy="191.7" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 128 players: 5.70 ms</title></circle>
+<line x1="846.0" y1="191.7" x2="862.0" y2="191.7" stroke="#d95926" stroke-width="2"/><circle class="ring" cx="854.0" cy="191.7" r="3.5" fill="#d95926" stroke-width="1.5"/><text class="t1" x="868.0" y="195.7">lightning-rod</text>
+<text class="t1 panel" x="16.0" y="400.0">Received per player (KB/s, log scale)</text>
+<line class="grid" x1="68.0" y1="644.0" x2="332.0" y2="644.0" stroke-width="1"/><text class="t2" x="62.0" y="648.0" text-anchor="end">1</text>
+<line class="grid" x1="68.0" y1="418.0" x2="332.0" y2="418.0" stroke-width="1"/><text class="t2" x="62.0" y="422.0" text-anchor="end">10</text>
+<line class="axis" x1="68.0" y1="644.0" x2="332.0" y2="644.0" stroke-width="1"/>
+<text class="t2" x="68.0" y="660.0" text-anchor="middle">1</text>
+<text class="t2" x="134.0" y="660.0" text-anchor="middle">16</text>
+<text class="t2" x="200.0" y="660.0" text-anchor="middle">32</text>
+<text class="t2" x="266.0" y="660.0" text-anchor="middle">64</text>
+<text class="t2" x="332.0" y="660.0" text-anchor="middle">128</text>
+<text class="t2" x="200.0" y="676.0" text-anchor="middle">players</text>
+<line x1="68.0" y1="478.6" x2="134.0" y2="487.3" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="134.0" y1="487.3" x2="200.0" y2="487.2" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="200.0" y1="487.2" x2="266.0" y2="484.5" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="266.0" y1="484.5" x2="332.0" y2="435.9" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><circle class="ring" cx="68.0" cy="478.6" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 1 players: 5.39 KB/s</title></circle><circle class="ring" cx="134.0" cy="487.3" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 16 players: 4.94 KB/s</title></circle><circle class="ring" cx="200.0" cy="487.2" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 32 players: 4.94 KB/s</title></circle><circle class="ring" cx="266.0" cy="484.5" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 64 players: 5.08 KB/s</title></circle><circle class="ring" cx="332.0" cy="435.9" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 128 players: 8.33 KB/s</title></circle>
+<line x1="346.0" y1="435.9" x2="362.0" y2="435.9" stroke="#d95926" stroke-width="2"/><circle class="ring" cx="354.0" cy="435.9" r="3.5" fill="#d95926" stroke-width="1.5"/><text class="t1" x="368.0" y="439.9">lightning-rod</text>
+<text class="t1 panel" x="516.0" y="400.0">Peak memory (GB, log scale, doubling)</text>
+<line class="grid" x1="568.0" y1="644.0" x2="832.0" y2="644.0" stroke-width="1"/><text class="t2" x="562.0" y="648.0" text-anchor="end">0.5</text>
+<line class="grid" x1="568.0" y1="598.5" x2="832.0" y2="598.5" stroke-width="1"/><text class="t2" x="562.0" y="602.5" text-anchor="end">1</text>
+<line class="grid" x1="568.0" y1="552.9" x2="832.0" y2="552.9" stroke-width="1"/><text class="t2" x="562.0" y="556.9" text-anchor="end">2</text>
+<line class="grid" x1="568.0" y1="507.4" x2="832.0" y2="507.4" stroke-width="1"/><text class="t2" x="562.0" y="511.4" text-anchor="end">4</text>
+<line class="grid" x1="568.0" y1="461.9" x2="832.0" y2="461.9" stroke-width="1"/><text class="t2" x="562.0" y="465.9" text-anchor="end">8</text>
+<line class="limit" x1="568.0" y1="418.0" x2="832.0" y2="418.0" stroke-width="1.5" stroke-dasharray="6 4"/><text class="limit-text" x="572.0" y="414.0">machine 15.6 GB</text>
+<line class="limit" x1="568.0" y1="436.9" x2="832.0" y2="436.9" stroke-width="1.5" stroke-dasharray="6 4"/><text class="limit-text" x="572.0" y="432.9">Java heap limit 11.7 GB</text>
+<line class="axis" x1="568.0" y1="644.0" x2="832.0" y2="644.0" stroke-width="1"/>
+<text class="t2" x="568.0" y="660.0" text-anchor="middle">1</text>
+<text class="t2" x="634.0" y="660.0" text-anchor="middle">16</text>
+<text class="t2" x="700.0" y="660.0" text-anchor="middle">32</text>
+<text class="t2" x="766.0" y="660.0" text-anchor="middle">64</text>
+<text class="t2" x="832.0" y="660.0" text-anchor="middle">128</text>
+<text class="t2" x="700.0" y="676.0" text-anchor="middle">players</text>
+<line x1="568.0" y1="634.0" x2="634.0" y2="625.7" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="634.0" y1="625.7" x2="700.0" y2="620.1" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="700.0" y1="620.1" x2="766.0" y2="617.7" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="766.0" y1="617.7" x2="832.0" y2="611.5" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><circle class="ring" cx="568.0" cy="634.0" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 1 players: 0.58 GB</title></circle><circle class="ring" cx="634.0" cy="625.7" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 16 players: 0.66 GB</title></circle><circle class="ring" cx="700.0" cy="620.1" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 32 players: 0.72 GB</title></circle><circle class="ring" cx="766.0" cy="617.7" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 64 players: 0.75 GB</title></circle><circle class="ring" cx="832.0" cy="611.5" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 128 players: 0.82 GB</title></circle>
+<line x1="846.0" y1="611.5" x2="862.0" y2="611.5" stroke="#d95926" stroke-width="2"/><circle class="ring" cx="854.0" cy="611.5" r="3.5" fill="#d95926" stroke-width="1.5"/><text class="t1" x="868.0" y="615.5">lightning-rod</text>
+<text class="t1 panel" x="16.0" y="720.0">Placed block shown p99 (ms, log scale)</text>
+<line class="grid" x1="68.0" y1="964.0" x2="332.0" y2="964.0" stroke-width="1"/><text class="t2" x="62.0" y="968.0" text-anchor="end">10</text>
+<line class="grid" x1="68.0" y1="851.0" x2="332.0" y2="851.0" stroke-width="1"/><text class="t2" x="62.0" y="855.0" text-anchor="end">100</text>
+<line class="grid" x1="68.0" y1="738.0" x2="332.0" y2="738.0" stroke-width="1"/><text class="t2" x="62.0" y="742.0" text-anchor="end">1k</text>
+<line class="limit" x1="68.0" y1="806.0" x2="332.0" y2="806.0" stroke-width="1.5" stroke-dasharray="6 4"/><text class="limit-text" x="72.0" y="802.0">limit 250 ms</text>
+<line class="axis" x1="68.0" y1="964.0" x2="332.0" y2="964.0" stroke-width="1"/>
+<text class="t2" x="68.0" y="980.0" text-anchor="middle">1</text>
+<text class="t2" x="134.0" y="980.0" text-anchor="middle">16</text>
+<text class="t2" x="200.0" y="980.0" text-anchor="middle">32</text>
+<text class="t2" x="266.0" y="980.0" text-anchor="middle">64</text>
+<text class="t2" x="332.0" y="980.0" text-anchor="middle">128</text>
+<text class="t2" x="200.0" y="996.0" text-anchor="middle">players</text>
+<line x1="68.0" y1="881.9" x2="134.0" y2="831.9" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="134.0" y1="831.9" x2="200.0" y2="881.9" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="200.0" y1="881.9" x2="266.0" y2="822.1" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><line x1="266.0" y1="822.1" x2="332.0" y2="840.9" stroke="#d95926" stroke-width="2" stroke-linecap="round"/><circle class="ring" cx="68.0" cy="881.9" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 1 players: 53.25 ms</title></circle><circle class="ring" cx="134.0" cy="831.9" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 16 players: 147.46 ms</title></circle><circle class="ring" cx="200.0" cy="881.9" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 32 players: 53.25 ms</title></circle><circle class="ring" cx="266.0" cy="822.1" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 64 players: 180.22 ms</title></circle><circle class="ring" cx="332.0" cy="840.9" r="4" fill="#d95926" stroke-width="2"><title>lightning-rod, 128 players: 122.88 ms</title></circle>
+<line x1="346.0" y1="840.9" x2="362.0" y2="840.9" stroke="#d95926" stroke-width="2"/><circle class="ring" cx="354.0" cy="840.9" r="3.5" fill="#d95926" stroke-width="1.5"/><text class="t1" x="368.0" y="844.9">lightning-rod</text>
+</svg>
