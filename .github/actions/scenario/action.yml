@@ -100,7 +100,7 @@ runs:
       shell: bash
       run: ./setup.sh tile
     - shell: bash
-      run: MC_SERVER_BENCH_BUILT=1 "scenarios/${{ inputs.scenario }}.sh" --terrain=${{ inputs.terrain }} --repeat=${{ inputs.repeat }}
+      run: MC_SERVER_BENCH_BUILT=1 "scenarios/${{ inputs.scenario }}.sh" --terrain=${{ inputs.terrain }} --repeat=${{ inputs.repeat }} $SERVERS
     # Whatever results there are, also of a scenario that failed partway.
     - if: always()
       uses: actions/upload-artifact@v7
